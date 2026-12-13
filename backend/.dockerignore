@@ -1,0 +1,16 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+tests/
+scripts/
+models_cache/
+chroma_db/
+dist/
+build/
+.env
+.env.*
+*.log

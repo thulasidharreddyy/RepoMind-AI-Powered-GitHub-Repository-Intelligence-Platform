@@ -1,0 +1,125 @@
+# ============================================================
+# RepoMind .gitignore
+# ============================================================
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+parts/
+var/
+sdist/
+develop-eggs/
+.installed.cfg
+lib/
+lib64/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# --- Environment & Secrets (NEVER COMMIT THESE) ---
+.env
+.env.*
+!.env.example
+!deploy/.env.production.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.pgpass
+.netrc
+credentials.json
+id_rsa
+id_ed25519
+secrets/
+
+# --- Database ---
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite*-wal
+*.sqlite*-shm
+*.db-journal
+*.sqlite*-journal
+backups/
+*.dump
+*.backup
+*.bak
+*.sql.gz
+
+# --- ChromaDB local data & cached ML models ---
+chroma_db/
+chroma_data/
+models_cache/
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+pytorch_model*.bin
+
+# --- Alembic ---
+# Keep migrations, ignore runtime files
+*.pyc
+
+# --- Node / Frontend ---
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/build/
+*.tsbuildinfo
+
+# --- IDE ---
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# --- Logs ---
+*.log
+logs/
+
+# --- Testing ---
+.pytest_cache/
+.coverage
+.coverage.*
+frontend/coverage/
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# --- Generated evaluation results ---
+docs/benchmarks/*_benchmark_results.json
+docs/verification/phase5_1_tokenizer_parity.json
+
+# --- Docker ---
+# Keep Dockerfiles and compose, ignore runtime data
+postgres_data/
+redis_data/
+chroma_data/
+embedding_cache/
+ollama_data/
+
+# --- OS ---
+.DS_Store
+desktop.ini
