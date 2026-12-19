@@ -95,6 +95,7 @@ class PreparedRagStream:
     messages: List[BaseMessage]
     abstained: bool = False
     grounded: bool = True
+    user_id: Optional[UUID] = None
 
 
 class RagService:
@@ -120,6 +121,7 @@ class RagService:
         conversation_id: Optional[UUID],
         repository_id: UUID,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
     ) -> Tuple[Optional[Conversation], List[Tuple[str, str]]]:
         """
         Validate conversation ownership and fetch ONLY the bounded trailing `N` messages
@@ -130,7 +132,7 @@ class RagService:
             return None, []
 
         conversation = await db.get(Conversation, conversation_id)
-        if conversation is None:
+        if conversation is None or (user_id is not None and conversation.user_id != user_id):
             raise ConversationNotFoundError(f"Conversation '{conversation_id}' not found.")
         if conversation.repository_id != repository_id:
             raise RagInputError(
@@ -166,18 +168,20 @@ class RagService:
         prompt_tokens: Optional[int],
         completion_tokens: Optional[int],
         chunks: Sequence[RetrievedChunk],
+        user_id: Optional[UUID] = None,
     ) -> Tuple[Conversation, Message, List[SourceReference]]:
         """Persist grounded Conversation, user Message, assistant Message, and verified SourceReferences."""
         now = datetime.now(timezone.utc)
         if conversation_id is not None:
             conversation = await db.get(Conversation, conversation_id)
-            if conversation is None:
+            if conversation is None or (user_id is not None and conversation.user_id != user_id):
                 raise ConversationNotFoundError(f"Conversation '{conversation_id}' not found.")
             conversation.model_name = model_name
             conversation.embedding_model = embedding_model
             conversation.updated_at = now
         else:
             conversation = Conversation(
+                user_id=user_id,
                 repository_id=repository_id,
                 title=_derive_conversation_title(question),
                 model_name=model_name,
@@ -351,6 +355,7 @@ class RagService:
         repo_id: UUID,
         query: str,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         top_k: Optional[int] = None,
         language: Optional[str] = None,
         unit_type: Optional[str] = None,
@@ -359,6 +364,9 @@ class RagService:
         """Run semantic embedding retrieval against ChromaDB + PostgreSQL without invoking Ollama."""
         resolved_top_k = settings.rag_top_k if top_k is None else int(top_k)
         t0 = time.perf_counter()
+        ret_kwargs: Dict[str, Any] = {}
+        if user_id is not None:
+            ret_kwargs["user_id"] = user_id
         repo, chunks, clean_query = await self.retriever.retrieve(
             repo_id=repo_id,
             query=query,
@@ -367,6 +375,7 @@ class RagService:
             language=language,
             unit_type=unit_type,
             min_similarity=min_similarity,
+            **ret_kwargs,
         )
         retrieval_ms = max(0, int((time.perf_counter() - t0) * 1000))
         return {
@@ -386,6 +395,7 @@ class RagService:
         repo_id: UUID,
         query: str,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         conversation_id: Optional[UUID] = None,
         top_k: Optional[int] = None,
         language: Optional[str] = None,
@@ -399,6 +409,9 @@ class RagService:
         """
         t_total_start = time.perf_counter()
         t_ret_start = time.perf_counter()
+        ret_kwargs: Dict[str, Any] = {}
+        if user_id is not None:
+            ret_kwargs["user_id"] = user_id
         repo, chunks, clean_query = await self.retriever.retrieve(
             repo_id=repo_id,
             query=query,
@@ -407,6 +420,7 @@ class RagService:
             language=language,
             unit_type=unit_type,
             min_similarity=min_similarity,
+            **ret_kwargs,
         )
         retrieval_ms = max(0, int((time.perf_counter() - t_ret_start) * 1000))
 
@@ -414,6 +428,7 @@ class RagService:
             conversation_id=conversation_id,
             repository_id=repo.id,
             db=db,
+            user_id=user_id,
         )
 
         # Deterministic abstention before touching Ollama or saving an ungrounded turn
@@ -477,6 +492,7 @@ class RagService:
             prompt_tokens=llm_resp.prompt_tokens,
             completion_tokens=llm_resp.completion_tokens,
             chunks=verified_chunks,
+            user_id=user_id,
         )
 
         logger.info(
@@ -522,6 +538,7 @@ class RagService:
         repo_id: UUID,
         query: str,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         conversation_id: Optional[UUID] = None,
         top_k: Optional[int] = None,
         language: Optional[str] = None,
@@ -533,6 +550,9 @@ class RagService:
         (or prepare deterministic abstention) before opening the SSE response.
         """
         t_ret_start = time.perf_counter()
+        ret_kwargs: Dict[str, Any] = {}
+        if user_id is not None:
+            ret_kwargs["user_id"] = user_id
         repo, chunks, clean_query = await self.retriever.retrieve(
             repo_id=repo_id,
             query=query,
@@ -541,6 +561,7 @@ class RagService:
             language=language,
             unit_type=unit_type,
             min_similarity=min_similarity,
+            **ret_kwargs,
         )
         retrieval_ms = max(0, int((time.perf_counter() - t_ret_start) * 1000))
 
@@ -548,6 +569,7 @@ class RagService:
             conversation_id=conversation_id,
             repository_id=repo.id,
             db=db,
+            user_id=user_id,
         )
 
         if not chunks:
@@ -570,6 +592,7 @@ class RagService:
                 messages=[],
                 abstained=True,
                 grounded=False,
+                user_id=user_id,
             )
 
         messages, included_chunks, _ = build_langchain_messages_with_budget(
@@ -598,6 +621,7 @@ class RagService:
             messages=messages,
             abstained=False,
             grounded=True,
+            user_id=user_id,
         )
 
     async def iter_sse_events(self, prepared: PreparedRagStream) -> AsyncIterator[str]:
@@ -718,6 +742,7 @@ class RagService:
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     chunks=verified_chunks,
+                    user_id=prepared.user_id,
                 )
             except Exception:
                 await stream_db.rollback()
@@ -757,6 +782,7 @@ class RagService:
         db: AsyncSession,
         *,
         repository_id: Optional[UUID] = None,
+        user_id: Optional[UUID] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         """List stored conversations ordered by most recently updated."""
@@ -772,6 +798,8 @@ class RagService:
             .order_by(desc(Conversation.updated_at))
             .limit(max(1, min(int(limit), 200)))
         )
+        if user_id is not None:
+            stmt = stmt.where(Conversation.user_id == user_id)
         if repository_id is not None:
             stmt = stmt.where(Conversation.repository_id == repository_id)
 
@@ -795,6 +823,8 @@ class RagService:
     async def get_conversation_detail(
         conversation_id: UUID,
         db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
     ) -> Dict[str, Any]:
         """Return full conversation details including ordered messages and source citations."""
         stmt = (
@@ -805,6 +835,8 @@ class RagService:
             )
             .where(Conversation.id == conversation_id)
         )
+        if user_id is not None:
+            stmt = stmt.where(Conversation.user_id == user_id)
         conv = (await db.execute(stmt)).scalar_one_or_none()
         if conv is None:
             raise ConversationNotFoundError(f"Conversation '{conversation_id}' not found.")
@@ -855,10 +887,15 @@ class RagService:
         }
 
     @staticmethod
-    async def delete_conversation(conversation_id: UUID, db: AsyncSession) -> None:
+    async def delete_conversation(
+        conversation_id: UUID,
+        db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
+    ) -> None:
         """Delete a conversation and cascade delete its messages and source references."""
         conv = await db.get(Conversation, conversation_id)
-        if conv is None:
+        if conv is None or (user_id is not None and conv.user_id != user_id):
             raise ConversationNotFoundError(f"Conversation '{conversation_id}' not found.")
         await db.delete(conv)
         await db.commit()

@@ -54,9 +54,10 @@ class _FakeAgentChatModel:
         )
 
 
-def _seed_sample_repo(db_session, *, slug: str) -> Repository:
+def _seed_sample_repo(db_session, *, slug: str, user_id=None) -> Repository:
     unique = f"{slug}-{uuid.uuid4().hex[:6]}"
     repo = Repository(
+        user_id=user_id,
         owner="phase6-test",
         name=slug,
         full_name=f"phase6-test/{unique}",
@@ -122,9 +123,9 @@ async def _populate_parse_and_embed(
 
 
 @pytest.mark.asyncio
-async def test_phase6_agents_e2e_routing_rag_bypass_stream_and_crud(client, db_session, tmp_path):
-    repo = _seed_sample_repo(db_session, slug="agent-e2e")
-    repo_other = _seed_sample_repo(db_session, slug="agent-other")
+async def test_phase6_agents_e2e_routing_rag_bypass_stream_and_crud(client, db_session, test_user, tmp_path):
+    repo = _seed_sample_repo(db_session, slug="agent-e2e", user_id=test_user.id)
+    repo_other = _seed_sample_repo(db_session, slug="agent-other", user_id=test_user.id)
 
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5",
@@ -256,7 +257,7 @@ async def test_phase6_agents_e2e_routing_rag_bypass_stream_and_crud(client, db_s
 
 
 @pytest.mark.asyncio
-async def test_phase6_agents_error_status_mapping_and_interrupted_recovery(client, db_session, tmp_path):
+async def test_phase6_agents_error_status_mapping_and_interrupted_recovery(client, db_session, test_user, tmp_path):
     # 1. Missing repository -> 404
     r_missing = await client.post(
         "/api/v1/agents/run",
@@ -265,7 +266,7 @@ async def test_phase6_agents_error_status_mapping_and_interrupted_recovery(clien
     assert r_missing.status_code == 404
 
     # 2. Locked/busy repository -> 409; pending repository -> 400
-    repo = _seed_sample_repo(db_session, slug="agent-err")
+    repo = _seed_sample_repo(db_session, slug="agent-err", user_id=test_user.id)
     repo.status = "ready"
     repo.embedding_status = "pending"
     await db_session.commit()
@@ -361,7 +362,7 @@ async def test_migration_0007_upgrade_downgrade_roundtrip(db_session):
         assert up_0007.returncode == 0, up_0007.stderr + up_0007.stdout
 
         up = subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            [sys.executable, "-m", "alembic", "upgrade", "0009_phase6_final_remediation"],
             cwd=backend_dir,
             env=env,
             capture_output=True,

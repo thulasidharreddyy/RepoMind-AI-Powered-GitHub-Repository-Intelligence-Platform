@@ -101,6 +101,10 @@ logs/
 
 # --- Testing ---
 .pytest_cache/
+test-results/
+playwright-report/
+blob-report/
+**/playwright/.cache/
 .coverage
 .coverage.*
 frontend/coverage/

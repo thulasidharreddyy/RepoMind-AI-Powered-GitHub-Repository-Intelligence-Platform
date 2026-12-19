@@ -10,37 +10,226 @@ How it works:
   - Changing a value = edit .env, restart server. No code changes needed.
 """
 
+import math
+import os
 import re
 from functools import lru_cache
-from typing import List
+from typing import List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 from cryptography.fernet import Fernet
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def require_test_database_url(test_url: str, *application_urls: str) -> str:
-    """Validate the explicit test target before pytest or benchmarks can connect."""
+PERMITTED_CONNECTABLE_TEST_DB_HOSTS = frozenset(
+    {"127.0.0.1", "localhost", "::1", "postgres-test", "postgres_test"}
+)
+PERMITTED_TEST_DB_HOSTS = PERMITTED_CONNECTABLE_TEST_DB_HOSTS | frozenset({"db.invalid"})
+PROHIBITED_TEST_DB_NAMES = frozenset({"", "repomind", "postgres", "template0", "template1", "_test"})
+PROHIBITED_TEST_DB_ROLES = frozenset({"", "postgres", "pgadmin", "repomind", "root"})
+
+
+def _canonical_db_host(hostname: Optional[str]) -> str:
+    h = (hostname or "").strip().lower()
+    if h in {"localhost", "127.0.0.1", "::1"}:
+        return "__loopback__"
+    return h
+
+
+def require_test_database_url(
+    test_url: str,
+    *application_urls: str,
+    require_connectable_host: bool = False,
+    environment: Optional[str] = None,
+) -> str:
+    """
+    Validate an explicit isolated test PostgreSQL target before pytest, E2E harnesses,
+    or benchmarks can connect or apply migrations.
+    """
+    active_env = (
+        environment if environment is not None else os.environ.get("ENVIRONMENT", "")
+    ).strip().lower()
+    if active_env != "testing":
+        raise ValueError(
+            "Refusing test database operation outside explicit ENVIRONMENT=testing configuration."
+        )
+
     test = urlparse(test_url)
+    host = (test.hostname or "").strip().lower()
+    allowed_hosts = (
+        PERMITTED_CONNECTABLE_TEST_DB_HOSTS if require_connectable_host else PERMITTED_TEST_DB_HOSTS
+    )
+    db_name = unquote(test.path).lstrip("/")
+    username = unquote(test.username or "")
+    password = unquote(test.password or "")
+
     if (
         test.scheme != "postgresql+asyncpg"
-        or not test.username
-        or not unquote(test.path).endswith("_test")
-        or "change_me" in unquote(test.password or "").lower()
+        or host not in allowed_hosts
+        or not username
+        or username.lower() in PROHIBITED_TEST_DB_ROLES
+        or not password
+        or "change_me" in password.lower()
+        or db_name in PROHIBITED_TEST_DB_NAMES
+        or not db_name.endswith("_test")
+        or len(db_name) <= len("_test")
     ):
-        raise ValueError("Set TEST_DATABASE_URL to an asyncpg database ending in _test with a test-only role.")
+        raise ValueError(
+            "Set TEST_DATABASE_URL to an isolated asyncpg test database on a permitted test host "
+            "(ending in _test, using test-only role and credentials)."
+        )
 
     for url in application_urls:
+        if not url or not str(url).strip():
+            continue
         app = urlparse(url)
-        same_server = (test.hostname, test.port or 5432) == (app.hostname, app.port or 5432)
+        same_server = (
+            _canonical_db_host(test.hostname),
+            test.port or 5432,
+        ) == (_canonical_db_host(app.hostname), app.port or 5432)
         if same_server and (
-            unquote(test.path) == unquote(app.path)
-            or unquote(test.username) == unquote(app.username or "")
+            db_name == unquote(app.path).lstrip("/")
+            or username == unquote(app.username or "")
         ):
             raise ValueError("Use a separate test database and role.")
-        if test.password and unquote(test.password) == unquote(app.password or ""):
+        if password and password == unquote(app.password or ""):
             raise ValueError("Do not reuse the application database password in tests.")
     return test_url
+
+
+def verify_live_test_database_identity(
+    test_async_url: str,
+    alembic_sync_url: str,
+    *application_urls: str,
+    require_connectable_host: bool = True,
+    environment: Optional[str] = None,
+) -> Tuple[str, str]:
+    """
+    Validate TEST_DATABASE_URL + Alembic target parity, open a synchronous DB connection,
+    query `SELECT current_database(), current_user`, and verify the live PostgreSQL
+    database and role match the isolated test target (never dev DB) before migrations.
+    """
+    validated_async = require_test_database_url(
+        test_async_url,
+        *application_urls,
+        require_connectable_host=require_connectable_host,
+        environment=environment,
+    )
+    expected_sync = validated_async.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
+    if not alembic_sync_url or alembic_sync_url != expected_sync:
+        raise ValueError(
+            "ALEMBIC_DATABASE_URL must match validated TEST_DATABASE_URL synchronously."
+        )
+
+    parsed_test = urlparse(validated_async)
+    expected_db = unquote(parsed_test.path).lstrip("/")
+    expected_user = unquote(parsed_test.username or "")
+
+    from sqlalchemy import create_engine, text
+
+    privilege_query = text(
+        """
+        SELECT
+            current_database(),
+            current_user,
+            r.rolsuper,
+            r.rolcreatedb,
+            r.rolcreaterole,
+            r.rolbypassrls,
+            r.rolreplication,
+            COALESCE(
+                (
+                    SELECT bool_or(
+                        pg_has_role(current_user, m.oid, 'MEMBER')
+                        AND (
+                            m.rolsuper
+                            OR m.rolcreatedb
+                            OR m.rolcreaterole
+                            OR m.rolbypassrls
+                            OR m.rolreplication
+                            OR m.rolname IN (
+                                'pg_execute_server_program',
+                                'pg_read_server_files',
+                                'pg_write_server_files',
+                                'pg_signal_backend',
+                                'pg_read_all_data',
+                                'pg_write_all_data'
+                            )
+                        )
+                    )
+                    FROM pg_catalog.pg_roles AS m
+                    WHERE m.oid <> r.oid
+                ),
+                false
+            ) AS has_elevated_membership
+        FROM pg_catalog.pg_roles AS r
+        WHERE r.rolname = current_user
+        """
+    )
+
+    probe_engine = create_engine(alembic_sync_url, pool_pre_ping=True)
+    try:
+        with probe_engine.connect() as conn:
+            row = conn.execute(privilege_query).fetchone()
+            if not row or len(row) < 8:
+                raise RuntimeError(
+                    "SAFETY ABORT: Failed to retrieve live PostgreSQL database identity and role privileges."
+                )
+            live_db, live_user = str(row[0]), str(row[1])
+            priv_flags = {
+                "rolsuper": row[2],
+                "rolcreatedb": row[3],
+                "rolcreaterole": row[4],
+                "rolbypassrls": row[5],
+                "rolreplication": row[6],
+                "elevated_role_membership": row[7],
+            }
+    except Exception as exc:
+        if isinstance(exc, (ValueError, RuntimeError)):
+            raise
+        raise RuntimeError(f"Live PostgreSQL target verification failed: {exc}") from exc
+    finally:
+        probe_engine.dispose()
+
+    if any(type(val) is not bool for val in priv_flags.values()):
+        raise RuntimeError(
+            f"SAFETY ABORT: Could not verify PostgreSQL role privilege attributes for '{live_user}'."
+        )
+
+    denied_privs = [name for name, enabled in priv_flags.items() if enabled is True]
+    if denied_privs:
+        raise RuntimeError(
+            f"SAFETY ABORT: PostgreSQL role '{live_user}' holds prohibited elevated privileges "
+            f"({', '.join(denied_privs)}); use a dedicated unprivileged test role."
+        )
+
+    if (
+        live_db != expected_db
+        or live_user != expected_user
+        or not live_db.endswith("_test")
+        or live_db in PROHIBITED_TEST_DB_NAMES
+        or live_user.lower() in PROHIBITED_TEST_DB_ROLES
+    ):
+        raise RuntimeError(
+            f"SAFETY ABORT: Connected PostgreSQL target ({live_db} as {live_user}) "
+            f"does not match validated isolated test target ({expected_db} as {expected_user})."
+        )
+
+    for app_url in application_urls:
+        if not app_url or not str(app_url).strip():
+            continue
+        parsed_app = urlparse(app_url)
+        same_server = (
+            _canonical_db_host(parsed_test.hostname),
+            parsed_test.port or 5432,
+        ) == (_canonical_db_host(parsed_app.hostname), parsed_app.port or 5432)
+        app_db = unquote(parsed_app.path).lstrip("/")
+        if same_server and app_db and live_db == app_db:
+            raise RuntimeError(
+                f"SAFETY ABORT: Connected database '{live_db}' matches application target database."
+            )
+
+    return live_db, live_user
 
 
 class Settings(BaseSettings):
@@ -70,6 +259,7 @@ class Settings(BaseSettings):
 
     # ---- Security ----
     secret_key: str
+    jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
     github_token_encryption_key: str
@@ -119,6 +309,11 @@ class Settings(BaseSettings):
     agent_temperature: float = 0.1
     agent_max_concurrent_runs: int = 8
 
+    # ---- Phase 7: Multi-Repository Comparison ----
+    comparison_timeout_seconds: int = 240
+    comparison_top_k_per_repo: int = 6
+    comparison_num_predict: int = 1024
+
     # ---- Repository Ingestion Limits ----
     max_file_size_kb: int = 500
     max_repo_files: int = 5000
@@ -136,6 +331,24 @@ class Settings(BaseSettings):
 
     # ---- CORS ----
     cors_origins: str = "http://localhost:5173"
+
+    # ---- Phase 11: Rate Limiting, Health & OpenAPI Exposure ----
+    rate_limit_enabled: bool = True
+    rate_limit_trust_proxy_headers: bool = False
+    rate_limit_trusted_proxies: str = "127.0.0.1,::1"
+    rate_limit_auth_register: str = "10/minute"
+    rate_limit_auth_login: str = "10/minute"
+    rate_limit_auth_login_account: str = "20/5 minutes"
+    rate_limit_auth_malformed_login: str = "5/minute"
+    login_body_read_timeout_seconds: float = 10.0
+    rate_limit_auth_refresh: str = "30/minute"
+    rate_limit_authenticated_write: str = "30/minute"
+    rate_limit_authenticated_read: str = "120/minute"
+    rate_limit_public_health: str = "60/minute"
+    rate_limit_preauth_ip: str = "240/minute"
+
+    expose_api_docs: bool | None = None
+    expose_detailed_health: bool = False
 
     # ---- Logging ----
     log_level: str = "INFO"
@@ -326,6 +539,97 @@ class Settings(BaseSettings):
             raise ValueError("AGENT_MAX_CONCURRENT_RUNS must be between 1 and 64.")
         return v
 
+    @field_validator("comparison_timeout_seconds")
+    @classmethod
+    def validate_comparison_timeout_seconds(cls, v: int) -> int:
+        if v < 10 or v > 600:
+            raise ValueError("COMPARISON_TIMEOUT_SECONDS must be between 10 and 600.")
+        return v
+
+    @field_validator("comparison_top_k_per_repo")
+    @classmethod
+    def validate_comparison_top_k_per_repo(cls, v: int) -> int:
+        if v < 1 or v > 15:
+            raise ValueError("COMPARISON_TOP_K_PER_REPO must be between 1 and 15.")
+        return v
+
+    @field_validator("comparison_num_predict")
+    @classmethod
+    def validate_comparison_num_predict(cls, v: int) -> int:
+        if v < 128 or v > 4096:
+            raise ValueError("COMPARISON_NUM_PREDICT must be between 128 and 4096.")
+        return v
+
+    @field_validator("jwt_algorithm")
+    @classmethod
+    def validate_jwt_algorithm(cls, v: str) -> str:
+        alg = (v or "").strip().upper()
+        if alg not in {"HS256", "HS384", "HS512"}:
+            raise ValueError("JWT_ALGORITHM must be one of HS256, HS384, HS512.")
+        return alg
+
+    @field_validator("access_token_expire_minutes")
+    @classmethod
+    def validate_access_token_expire_minutes(cls, v: int) -> int:
+        if v < 1 or v > 1440:
+            raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be between 1 and 1440.")
+        return v
+
+    @field_validator("refresh_token_expire_days")
+    @classmethod
+    def validate_refresh_token_expire_days(cls, v: int) -> int:
+        if v < 1 or v > 90:
+            raise ValueError("REFRESH_TOKEN_EXPIRE_DAYS must be between 1 and 90.")
+        return v
+
+    @field_validator(
+        "rate_limit_auth_register",
+        "rate_limit_auth_login",
+        "rate_limit_auth_login_account",
+        "rate_limit_auth_malformed_login",
+        "rate_limit_auth_refresh",
+        "rate_limit_authenticated_write",
+        "rate_limit_authenticated_read",
+        "rate_limit_public_health",
+        "rate_limit_preauth_ip",
+    )
+    @classmethod
+    def validate_rate_limit_rule(cls, v: str) -> str:
+        from limits import parse
+
+        cleaned = (v or "").strip()
+        try:
+            item = parse(cleaned)
+        except Exception as exc:
+            raise ValueError(
+                f"Invalid rate-limit specification '{v}'. Expected formats like '10/minute' or '20/5 minutes'."
+            ) from exc
+        if item.amount < 1:
+            raise ValueError("Rate limit amount must be >= 1.")
+        return cleaned
+
+    @field_validator("login_body_read_timeout_seconds")
+    @classmethod
+    def validate_login_body_read_timeout_seconds(cls, v: float) -> float:
+        if math.isnan(v) or math.isinf(v) or v <= 0.0 or v > 120.0:
+            raise ValueError(
+                "LOGIN_BODY_READ_TIMEOUT_SECONDS must be a finite number > 0 and <= 120."
+            )
+        return float(v)
+
+    @field_validator("rate_limit_trusted_proxies")
+    @classmethod
+    def validate_trusted_proxies(cls, v: str) -> str:
+        import ipaddress
+
+        entries = [part.strip() for part in (v or "").split(",") if part.strip()]
+        for entry in entries:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid RATE_LIMIT_TRUSTED_PROXIES entry: '{entry}'") from exc
+        return ",".join(entries)
+
     @model_validator(mode="after")
     def validate_security_settings(self) -> "Settings":
         """Enforce strong cryptographic keys in production and valid Fernet key format."""
@@ -372,6 +676,13 @@ class Settings(BaseSettings):
     @property
     def is_development(self) -> bool:
         return self.environment == "development"
+
+    @property
+    def should_expose_api_docs(self) -> bool:
+        """Expose Swagger/ReDoc/OpenAPI automatically in dev/test; disabled in production unless opted in."""
+        if self.expose_api_docs is not None:
+            return bool(self.expose_api_docs)
+        return not self.is_production
 
 
 @lru_cache()

@@ -38,6 +38,12 @@ class AgentRun(Base):
     )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     repository_id = Column(
         Uuid(as_uuid=True),
         ForeignKey("repositories.id", ondelete="CASCADE"),
@@ -74,6 +80,7 @@ class AgentRun(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     completed_at = Column(DateTime(timezone=True), nullable=True)
 
+    user = relationship("User", back_populates="agent_runs", lazy="noload")
     repository = relationship("Repository", back_populates="agent_runs")
     steps = relationship(
         "AgentStepLog",

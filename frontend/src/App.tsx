@@ -1,185 +1,229 @@
-/*
-  RepoMind – Root App Component (Phase 1 skeleton)
-  =================================================
-  This is the application shell. In Phase 10 it will contain:
-  - React Router with all 15 pages
-  - Theme context (light/dark)
-  - React Query provider
-  - Auth context
+import { lazy, Suspense, useEffect, useLayoutEffect, useState } from 'react'
+import {
+  BrowserRouter,
+  Navigate,
+  Outlet,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router-dom'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { MotionConfig } from 'motion/react'
+import { usePreferences } from './utils/usePreferences'
+import { identityKey, sessionRead, useSession } from './utils/useSession'
+import type { AuthUser } from './utils/authStorage'
+import { Dashboard, Connect, Overview } from './repositories/Pages'
+import './repositories/styles.css'
+import { Access, Landing, Missing, Settings, Shell } from './Foundation'
 
-  For now it renders a minimal health-check page so we can verify
-  the full stack: frontend → backend → health endpoint.
-*/
+const VisualizationPage = lazy(() => import('./visualization/VisualizationPage'))
+const AgentPage = lazy(() => import('./agents/AgentPage'))
+const ChatPage = lazy(() => import('./chat/ChatPage'))
+const CodeExplorer = lazy(() => import('./code/CodeExplorer'))
+const ComparisonPage = lazy(() => import('./comparison/ComparisonPage'))
+const Workspace = lazy(() => import('./Workspace'))
+type Account = ReturnType<typeof useSession>
+type Preferences = ReturnType<typeof usePreferences>
 
-import { useState, useEffect, useCallback } from 'react'
-import Button from '@/components/ui/Button'
-import RepositoryManager from '@/components/RepositoryManager'
-import RagChatPanel from '@/components/RagChatPanel'
-import AgentWorkflowPanel from '@/components/AgentWorkflowPanel'
+function RoutesForSession({ account, prefs }: { account: Account; prefs: Preferences }) {
+  const { session, source, signOut } = account
+  const { pathname, search, state } = useLocation()
+  const navigate = useNavigate()
+  const publicEntry = ['/', '/login', '/register'].includes(pathname)
+  const verifying = !!session && (source === 'startup' || (source === 'external' && !publicEntry))
+  const profile = useQuery({
+    queryKey: ['profile'],
+    enabled: verifying,
+    staleTime: Infinity,
+    queryFn: async ({ signal }) => {
+      if (!session) throw new Error('Missing session')
+      const user = await sessionRead<AuthUser>(session, '/api/v1/auth/me', signal)
+      if (user.id !== session.user.id || !user.is_active) throw new Error('Invalid profile')
+      return user
+    },
+  })
 
-interface HealthData {
-  status: string
-  version: string
-  environment: string
-  database: { status: string; detail?: string }
-  ollama: { status: string; detail?: string }
-  configuration: {
-    llm_model: string
-    embedding_model: string
-    max_file_size_kb: number
-    max_repo_files: number
-    rag_top_k: number
-  }
-}
-
-function StatusBadge({ status }: { status: string }) {
-  const colors: Record<string, string> = {
-    ok: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
-    degraded: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200',
-    connected: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
-    disconnected: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
-    unknown: 'bg-surface-100 text-surface-600',
-  }
-  return (
-    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${colors[status] ?? colors.unknown}`}>
-      {status}
-    </span>
-  )
-}
-
-function App() {
-  const [health, setHealth] = useState<HealthData | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
-  const fetchHealth = useCallback(() => {
-    setLoading(true)
-    setError(null)
-    fetch('/api/v1/health')
-      .then((r) => r.json())
-      .then((data) => {
-        setHealth(data)
-        setLoading(false)
-      })
-      .catch((err) => {
-        setError(String(err))
-        setLoading(false)
-      })
-  }, [])
-
+  // Public tabs can resume a new account without mounting the private workspace.
+  // A protected deep link still requires its own successful profile check.
+  const resume = useQuery({
+    queryKey: ['resume-count'],
+    enabled: !!session && source === 'external' && pathname === '/' && !profile.data,
+    queryFn: async ({ signal }) => {
+      if (!session) throw new Error('Missing session')
+      const repos = await sessionRead<unknown[]>(session, '/api/v1/repositories', signal)
+      return repos.length
+    },
+  })
   useEffect(() => {
-    fetchHealth()
-  }, [fetchHealth])
+    if (verifying && profile.isError)
+      signOut('Could not verify your session. Please sign in again.')
+  }, [verifying, profile.isError, signOut])
+
+  useLayoutEffect(() => {
+    if (window.scrollY) window.scrollTo(0, 0)
+    document.getElementById('content')?.focus({ preventScroll: true })
+  }, [pathname, profile.isSuccess])
+
+  function logout() {
+    signOut()
+    navigate('/login', { replace: true })
+  }
+
+  if (verifying && !profile.data)
+    return (
+      <div className="verification">
+        <p role="status">Verifying authentication session…</p>
+        <button className="action" onClick={logout}>
+          Sign Out
+        </button>
+      </div>
+    )
+
+  // Only a server-issued login/registration profile or /me can open private routes.
+  const user = profile.data ?? (source === 'login' ? session?.user : undefined)
+  const headerUser = user ?? (pathname === '/' && resume.isSuccess ? session?.user : undefined)
+  const from = state?.from
+  const target =
+    typeof from === 'string' &&
+    /^\/(?:settings|dashboard|workspace|history|compare|repositories\/[^/?#]+(?:\/(?:code|chat|agents|docs|security|visualization|dependencies))?)(?:\?[^#]*)?$/.test(from) &&
+    !from.includes('\\')
+      ? from
+      : '/dashboard'
+  const gate =
+    session && user ? <Outlet /> : <Navigate to="/login" state={{ from: pathname + search }} replace />
+  const access = (mode: 'login' | 'register') =>
+    session ? (
+      <Navigate to={source === 'external' ? '/' : target} replace />
+    ) : (
+      <Access key={mode} mode={mode} account={account} />
+    )
 
   return (
-    <div className="min-h-screen bg-surface-50 dark:bg-surface-950 font-sans">
-      {/* Header */}
-      <header className="border-b border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900">
-        <div className="max-w-4xl mx-auto px-6 py-4 flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-brand-600 flex items-center justify-center">
-            <span className="text-white font-bold text-sm">R</span>
-          </div>
-          <h1 className="text-lg font-semibold text-surface-900 dark:text-surface-50">
-            RepoMind
-          </h1>
-          <span className="text-xs text-surface-400">Phase 1 — System Health</span>
-          <div className="ml-auto">
-            <Button
-              variant="outline"
-              onClick={fetchHealth}
-              disabled={loading}
-              className="text-xs py-1 px-3"
-            >
-              {loading ? 'Checking...' : 'Refresh Status'}
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      {/* Main */}
-      <main className="max-w-4xl mx-auto px-6 py-10">
-        <h2 className="text-2xl font-bold text-surface-900 dark:text-surface-50 mb-2">
-          System Status
-        </h2>
-        <p className="text-surface-500 mb-8 text-sm">
-          Live health check — verifies frontend → backend → database connectivity.
-        </p>
-
-        {loading && (
-          <div className="text-surface-500 animate-pulse">Connecting to backend...</div>
-        )}
-
-        {error && (
-          <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700 text-sm">
-            <strong>Backend unreachable.</strong> {error}
-            <p className="mt-1 text-xs">Make sure uvicorn is running: <code className="font-mono bg-red-100 px-1 rounded">uvicorn app.main:app --reload</code></p>
-          </div>
-        )}
-
-        {health && (
-          <div className="space-y-4">
-            {/* Overall */}
-            <div className="rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900 p-5">
-              <div className="flex items-center justify-between mb-3">
-                <span className="font-medium text-surface-900 dark:text-surface-50">Overall</span>
-                <StatusBadge status={health.status} />
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-sm text-surface-500">
-                <span>Version: <span className="text-surface-700 dark:text-surface-300 font-mono">{health.version}</span></span>
-                <span>Environment: <span className="text-surface-700 dark:text-surface-300">{health.environment}</span></span>
-              </div>
-            </div>
-
-            {/* Database */}
-            <div className="rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900 p-5">
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-medium text-surface-900 dark:text-surface-50">PostgreSQL</span>
-                <StatusBadge status={health.database.status} />
-              </div>
-              <p className="text-xs text-surface-400 font-mono">{health.database.detail ?? '—'}</p>
-            </div>
-
-            {/* Ollama */}
-            <div className="rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900 p-5">
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-medium text-surface-900 dark:text-surface-50">Ollama LLM</span>
-                <StatusBadge status={health.ollama.status} />
-              </div>
-              <p className="text-xs text-surface-400 font-mono">{health.ollama.detail ?? '—'}</p>
-            </div>
-
-            {/* Config */}
-            <div className="rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900 p-5">
-              <span className="font-medium text-surface-900 dark:text-surface-50 block mb-3">Configuration</span>
-              <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
-                {Object.entries(health.configuration).map(([k, v]) => (
-                  <div key={k} className="flex justify-between">
-                    <dt className="text-surface-400">{k.replace(/_/g,' ')}</dt>
-                    <dd className="text-surface-700 dark:text-surface-300 font-mono text-xs">{String(v)}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
-        )}
-
-        {/* Phase 2: GitHub Repository Intelligence & Management */}
-        <div className="mt-10">
-          <RepositoryManager />
-        </div>
-
-        {/* Phase 5: Natural-Language Codebase RAG Q&A */}
-        <div className="mt-8">
-          <RagChatPanel />
-        </div>
-
-        {/* Phase 6: Multi-Agent LangGraph Orchestration */}
-        <div className="mt-8">
-          <AgentWorkflowPanel />
-        </div>
-      </main>
-    </div>
+    <Routes>
+      <Route
+        element={
+          <Shell
+            {...{ prefs, logout }}
+            user={headerUser}
+            signedIn={!!session}
+            workspace={!publicEntry && !!user}
+          />
+        }
+      >
+        <Route
+          index
+          element={<Landing signedIn={!!session} count={resume.data} notice={account.notice} />}
+        />
+        <Route path="login" element={access('login')} />
+        <Route path="register" element={access('register')} />
+        <Route element={gate}>
+          {['visualization', 'dependencies'].map((view) => (
+            <Route
+              key={view}
+              path={'repositories/:repoId/' + view}
+              element={
+                <Suspense fallback={<p role="status">Loading architecture…</p>}>
+                  {session && <VisualizationPage key={pathname} session={session} />}
+                </Suspense>
+              }
+            />
+          ))}
+          {['agents', 'docs', 'security'].map((view) => (
+            <Route
+              key={view}
+              path={'repositories/:repoId/' + view}
+              element={
+                <Suspense fallback={<p role="status">Loading specialist workspace…</p>}>
+                  <AgentPage key={pathname} />
+                </Suspense>
+              }
+            />
+          ))}
+          <Route
+            path="repositories/:repoId/chat"
+            element={
+              <Suspense fallback={<p role="status">Loading chat…</p>}>
+                <ChatPage key={pathname} />
+              </Suspense>
+            }
+          />
+          <Route
+            path="history"
+            element={
+              <Suspense fallback={<p role="status">Loading history…</p>}>
+                <ChatPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="compare"
+            element={
+              <Suspense fallback={<p role="status">Loading comparison…</p>}>
+                {session && <ComparisonPage session={session} />}
+              </Suspense>
+            }
+          />
+          <Route
+            path="repositories/:repoId/code"
+            element={
+              <Suspense fallback={<p role="status">Loading Code Explorer…</p>}>
+                {session && <CodeExplorer key={pathname} session={session} />}
+              </Suspense>
+            }
+          />
+          <Route path="dashboard" element={session && <Dashboard session={session} />} />
+          <Route path="repositories/new" element={session && <Connect session={session} />} />
+          <Route
+            path="repositories/:repoId"
+            element={session && <Overview key={pathname} session={session} />}
+          />
+          <Route
+            path="workspace"
+            element={
+              <Suspense fallback={<p role="status">Loading workspace…</p>}>
+                {session && <Workspace session={session} />}
+              </Suspense>
+            }
+          />
+          <Route path="settings" element={user ? <Settings {...{ user, prefs, logout }} /> : null} />
+        </Route>
+        <Route path="*" element={<Missing />} />
+      </Route>
+    </Routes>
   )
 }
 
-export default App
+function Scope({ account, prefs }: { account: Account; prefs: Preferences }) {
+  const [client] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, refetchOnWindowFocus: false },
+          mutations: { retry: false, networkMode: 'always' },
+        },
+      }),
+  )
+  useLayoutEffect(() => () => client.clear(), [client])
+  return (
+    <QueryClientProvider client={client}>
+      <RoutesForSession account={account} prefs={prefs} />
+    </QueryClientProvider>
+  )
+}
+
+export default function App() {
+  const account = useSession()
+  const prefs = usePreferences()
+  return (
+    <MotionConfig reducedMotion={prefs.reduce ? 'always' : 'user'}>
+      <BrowserRouter>
+        <Scope
+          key={account.session ? identityKey(account.session) : 'public'}
+          account={account}
+          prefs={prefs}
+        />
+      </BrowserRouter>
+    </MotionConfig>
+  )
+}

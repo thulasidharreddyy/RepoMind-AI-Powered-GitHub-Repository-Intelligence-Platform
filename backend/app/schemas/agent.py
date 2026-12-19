@@ -88,6 +88,8 @@ class AgentRunRequest(BaseModel):
         cleaned = (v or "").strip()
         if not cleaned:
             raise ValueError("Query cannot be empty or whitespace-only.")
+        if "\x00" in cleaned:
+            raise ValueError("Query contains invalid null characters.")
         return cleaned
 
     @field_validator("requested_agent")
@@ -184,7 +186,7 @@ class AgentRunResponse(BaseModel):
     sources: List[AgentSourceReferenceResponse] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def enforce_grounding_invariant(self) -> "AgentRunResponse":
+    def enforce_grounding_invariant(self) -> "AgentRunDetailResponse":
         g, gs, ab, ev = normalize_agent_grounding(
             grounded=self.grounded,
             grounding_status=self.grounding_status,
@@ -253,7 +255,7 @@ class AgentRunDetailResponse(AgentRunSummaryResponse):
     sources: List[AgentSourceReferenceResponse] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def enforce_grounding_invariant(self) -> "AgentRunResponse":
+    def enforce_grounding_invariant(self) -> "AgentRunDetailResponse":
         g, gs, ab, ev = normalize_agent_grounding(
             grounded=self.grounded,
             grounding_status=self.grounding_status,

@@ -1,6 +1,6 @@
 # RepoMind – Technology Stack
 
-> Version: 2.0 | Date: 2026-12-13 | Phase 5.1: **CLOSED — ACCEPTED WITH DOCUMENTED LIMITATIONS** | Phase 6: **PHASE 6 FINAL REMEDIATION 2 COMPLETE – PENDING INDEPENDENT RE-AUDIT** | Phase 7: **NOT STARTED – AWAITING EXPLICIT USER APPROVAL**
+> Stack verified through Phase 14 · 19 December 2026. Exact pinned dependencies live in [`backend/requirements.txt`](backend/requirements.txt) and [`frontend/package-lock.json`](frontend/package-lock.json). See [`PROJECT_STATUS.md`](PROJECT_STATUS.md).
 
 ---
 
@@ -117,15 +117,15 @@ Unsupported extensions & oversized/ignored files are safely skipped without cras
 | TypeScript | 5+ | Type safety |
 | Vite | 5+ | Build tool |
 | Tailwind CSS | 3+ | Utility-first styling |
-| React Router v6 | Latest | Client-side routing |
+| React Router v6 | `6.30.x` | Client-side routing and protected layouts |
 | Axios | Latest | HTTP API client |
-| React Query (TanStack) | Latest | Server state management |
+| TanStack Query | `5.x` | Session-scoped server state |
 | Zustand | Latest | Client state management |
-| React Flow | Latest | Architecture/dependency graphs |
-| Mermaid.js | Latest | Generated diagrams |
-| Prism.js / highlight.js | Latest | Code syntax highlighting |
+| React Flow (`@xyflow/react`) | `12.x` | Architecture and dependency graphs |
+| Mermaid | `12.x` | Deferred diagram rendering with SVG sanitization |
+| Prism.js | `1.30.x` | Code syntax highlighting |
 | Lucide React | Latest | Icons |
-| Framer Motion | Latest | Animations |
+| Motion (`motion/react`) | `15.x` | Workspace animation and reduced-motion support |
 
 ---
 
@@ -225,7 +225,7 @@ MAX_FILE_SIZE_KB=500
 MAX_REPO_FILES=5000
 
 # Database
-DATABASE_URL=postgresql+asyncpg://repomind:repomind@localhost:5432/repomind
+DATABASE_URL=postgresql+asyncpg://repomind:${POSTGRES_PASSWORD}@localhost:5432/repomind
 
 # Security
 SECRET_KEY=<generated-at-runtime>

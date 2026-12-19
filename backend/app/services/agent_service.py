@@ -18,7 +18,8 @@ import uuid
 from uuid import UUID
 import weakref
 
-from sqlalchemy import desc, select
+from anyio import CancelScope
+from sqlalchemy import desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aggregator import AGENT_ABSTENTION_TEXT
@@ -42,6 +43,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 import app.database.session as db_session_mod
 from app.models.agent_run import AgentRun, AgentSourceReference, AgentStepLog
+from app.models.conversation import Conversation
 from app.models.repository import Repository
 from app.rag.llm_client import OllamaLlmClient
 from app.rag.prompts import normalize_user_query
@@ -53,19 +55,22 @@ from app.services.concurrency import (
     DELETING_REPOSITORY_STATUSES,
     AgentAdmissionLease,
     AgentRunBusyError,
+    AgentVectorReads,
     RepositoryBusyError,
     RepositoryNotFoundError,
     RepositoryReadLease,
-    acquire_repository_read,
     acquire_repository_read_lease,
+    agent_writes_closed,
+    ensure_agent_admission_open,
     get_active_agent_run_count,
     is_agent_run_active,
+    is_agent_shutdown_in_progress,
     register_active_agent_run,
     register_lingering_agent_task,
     reserve_agent_run_slot,
     unregister_active_agent_run,
 )
-from app.services.rag_service import RagService
+from app.services.rag_service import ConversationNotFoundError, RagService
 
 logger = get_logger(__name__)
 
@@ -116,6 +121,9 @@ class PendingTerminalRecovery:
 _PENDING_TERMINAL_RECOVERIES_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[UUID, PendingTerminalRecovery]]" = (
     weakref.WeakKeyDictionary()
 )
+_TERMINAL_WRITES_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task]]" = (
+    weakref.WeakKeyDictionary()
+)
 _UNRESOLVED_TERMINAL_RECOVERIES_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[UUID, Dict[str, Any]]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -136,9 +144,9 @@ async def _execute_terminal_row_write(
     session and `SELECT ... FOR UPDATE`. Never overwrites an already-terminal run.
     Returns True if the row is now terminal (or absent); raises on DB failure.
     """
-    async with session_factory() as cleanup_db:
+    async with _OwnedSession(session_factory()) as cleanup_db:
         row_res = await cleanup_db.execute(
-            select(AgentRun).where(AgentRun.id == run_id).with_for_update()
+            select(AgentRun).where(AgentRun.id == run_id).with_for_update().execution_options(populate_existing=True)
         )
         run = row_res.scalar_one_or_none()
         if run is None or run.status != "running":
@@ -227,6 +235,9 @@ def _schedule_terminal_write_recovery(
         last_error=initial_error,
     )
     pending[run_id] = entry
+    if is_agent_shutdown_in_progress():
+        # A cancellation handler can schedule its retry after the initial shutdown wakeup.
+        entry.wake_event.set()
 
     async def _worker() -> None:
         try:
@@ -355,32 +366,27 @@ def clear_terminal_recovery_state() -> None:
     _UNRESOLVED_TERMINAL_RECOVERIES_BY_LOOP.pop(loop, None)
 
 
+def pending_terminal_tasks(*, wake: bool = False) -> set[asyncio.Task]:
+    """Include first writes through their handoff to a retry or lingering owner."""
+    loop = asyncio.get_running_loop()
+    tasks = set(_TERMINAL_WRITES_BY_LOOP.get(loop, ()))
+    for entry in _PENDING_TERMINAL_RECOVERIES_BY_LOOP.get(loop, {}).values():
+        if wake:
+            entry.wake_event.set()
+        if entry.task is not None and not entry.task.done():
+            tasks.add(entry.task)
+    return tasks
+
+
 async def drain_terminal_recovery_tasks(timeout: float = 5.0) -> int:
     """
     Wake sleeping terminal DB recovery retries to attempt an immediate flush before shutdown
     and wait up to `timeout` seconds. Returns count of recovery tasks STILL unfinished.
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return 0
-    pending = _PENDING_TERMINAL_RECOVERIES_BY_LOOP.get(loop)
-    if not pending:
-        return 0
-    live_tasks: List[asyncio.Task[None]] = []
-    for entry in list(pending.values()):
-        entry.wake_event.set()
-        if entry.task is not None and not entry.task.done():
-            live_tasks.append(entry.task)
+    live_tasks = pending_terminal_tasks(wake=True)
     if live_tasks:
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(asyncio.gather(*live_tasks, return_exceptions=True)),
-                timeout=max(0.05, float(timeout)),
-            )
-        except (asyncio.TimeoutError, TimeoutError):
-            pass
-    return get_pending_terminal_recovery_count()
+        await asyncio.wait(live_tasks, timeout=max(0.0, timeout))
+    return len(pending_terminal_tasks())
 
 
 def _format_sse(event: str, payload: Dict[str, Any]) -> str:
@@ -452,8 +458,49 @@ def _remaining_timeout(deadline: float) -> float:
     return remaining
 
 
+async def _join_shielded(cleanup: asyncio.Future[Any]) -> None:
+    """Finish cleanup through AnyIO cancellation and repeated native Task.cancel()."""
+    cancelled = None
+    with CancelScope(shield=True):
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        cleanup.result()
+    if cancelled is not None:
+        raise cancelled
+
+
+class _OwnedSession:
+    """Keep the owner alive until the session's complete exit protocol returns."""
+
+    def __init__(self, session_context):
+        self.context = session_context
+
+    async def __aenter__(self):
+        return await self.context.__aenter__()
+
+    async def __aexit__(self, *exc_info):
+        cleanup = asyncio.create_task(self.context.__aexit__(*exc_info))
+        await _join_shielded(cleanup)
+        return cleanup.result()
+
+
 async def _await_with_deadline(coro: Awaitable[Any], deadline: float) -> Any:
-    return await asyncio.wait_for(coro, timeout=_remaining_timeout(deadline))
+    # wait_for can lose its child when disconnect cancels a timeout's own
+    # cancellation wait. Keep the registered owner (and its session) alive
+    # until the operation exits. The outer SSE and shutdown drains stay bounded.
+    child = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({child}, timeout=_remaining_timeout(deadline))
+        if not done:
+            raise asyncio.TimeoutError("Agent run exceeded total deadline.")
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        child.cancel()
+        await _join_shielded(asyncio.gather(child, return_exceptions=True))
+        raise
+    return child.result()
 
 
 @dataclass
@@ -475,6 +522,7 @@ class PreparedAgentStream:
     deadline_monotonic: float
     run_id: UUID = field(default_factory=uuid.uuid4)
     started_perf: float = field(default_factory=time.perf_counter)
+    user_id: Optional[UUID] = None
     _admission_lease: Optional[AgentAdmissionLease] = field(default=None, repr=False, compare=False)
     _read_lease: Optional[RepositoryReadLease] = field(default=None, repr=False, compare=False)
     _admission_consumed: bool = field(default=False, repr=False, compare=False)
@@ -490,7 +538,9 @@ class PreparedAgentStream:
 
     def consume_leases(self) -> Tuple[Optional[AgentAdmissionLease], Optional[RepositoryReadLease]]:
         """Transfer lease ownership into the SSE stream task and detach fallback finalizers."""
-        if self._closed and not self._admission_consumed:
+        if self._admission_consumed:
+            raise AgentRunBusyError("Prepared agent stream has already been consumed.")
+        if self._closed:
             raise AgentRunBusyError("Prepared agent stream was closed before execution started.")
         self._admission_consumed = True
         if self._finalizer_admission is not None:
@@ -565,7 +615,7 @@ class _ManagedSseStream:
         self._prepared = prepared
         self._agen_factory = agen_factory
         self._agen: Optional[AsyncIterator[str]] = None
-        self._started = False
+        self._close_task: Optional[asyncio.Task[None]] = None
         self._closed = False
 
     def __aiter__(self) -> "_ManagedSseStream":
@@ -575,19 +625,27 @@ class _ManagedSseStream:
         if self._closed:
             raise StopAsyncIteration
         if self._agen is None:
-            self._started = True
-            self._agen = self._agen_factory()
+            try:
+                # The response can spend time waiting to send its initial headers.
+                ensure_agent_admission_open()
+                self._agen = self._agen_factory()
+            except BaseException:
+                self._closed = True
+                self._prepared.close()
+                raise
         return await self._agen.__anext__()
 
     async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if self._agen is not None and self._started:
-                await self._agen.aclose()
-        finally:
+        if not self._closed:
+            self._closed = True
             self._prepared.release_unconsumed()
+            if self._agen is not None:
+                self._close_task = asyncio.create_task(self._agen.aclose())
+        if self._close_task is None:
+            return
+
+        # All close callers wait for the same bounded generator cleanup.
+        await _join_shielded(self._close_task)
 
     async def athrow(self, typ: Any, val: Any = None, tb: Any = None) -> Any:
         if self._agen is None:
@@ -675,6 +733,11 @@ class AgentService:
         cancellation-drain waits so neither DB stalls nor cleanup cancellations leak tasks or
         silently drop cancellation semantics.
         """
+        # A response can be suspended inside ASGI send after its pipeline finished.
+        # Once the pool is closing, leave its committed marker for startup recovery.
+        if agent_writes_closed():
+            logger.warning("agent_terminal_write_after_shutdown", run_id=str(run_id))
+            return False
         session_factory = self._get_session_factory()
 
         async def _write() -> None:
@@ -689,6 +752,8 @@ class AgentService:
             )
 
         write_task = asyncio.create_task(_write())
+        writes = _TERMINAL_WRITES_BY_LOOP.setdefault(asyncio.get_running_loop(), set())
+        writes.add(write_task)
         cleanup_cancelled = False
         try:
             try:
@@ -739,6 +804,8 @@ class AgentService:
             if cleanup_cancelled:
                 raise asyncio.CancelledError("Agent terminal fallback cleanup was cancelled.") from cleanup_exc
             return False
+        finally:
+            writes.discard(write_task)
 
         if cleanup_cancelled:
             raise asyncio.CancelledError("Agent terminal fallback cleanup was cancelled.")
@@ -771,8 +838,10 @@ class AgentService:
         provenance_sources: Sequence[SpecialistSourceProvenance],
         conversation_id: Optional[UUID] = None,
     ) -> Tuple[AgentRun, List[AgentStepLog], List[AgentSourceReference]]:
+        # The initial insert may still be cached in this non-expiring session. Read
+        # the locked row's current status, including a winner from another session.
         row_res = await db.execute(
-            select(AgentRun).where(AgentRun.id == run_id).with_for_update()
+            select(AgentRun).where(AgentRun.id == run_id).with_for_update().execution_options(populate_existing=True)
         )
         run = row_res.scalar_one_or_none()
         if run is None:
@@ -868,6 +937,7 @@ class AgentService:
         repo_id: UUID,
         query: str,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         requested_agent: str = "auto",
         conversation_id: Optional[UUID] = None,
         max_steps: Optional[int] = None,
@@ -885,6 +955,8 @@ class AgentService:
             max_tool_calls=max_tool_calls,
         )
         admission_lease = self._reserve_run_slot()
+        read_lease = None
+        reads = AgentVectorReads()
         try:
             eff_multi = bool(
                 settings.agent_enable_multi_agent
@@ -892,13 +964,14 @@ class AgentService:
                 else enable_multi_agent
             )
 
-            async with acquire_repository_read(
+            read_lease = acquire_repository_read_lease(
                 repo_id,
                 conflict_message=(
                     "Cannot start agent run while repository ingestion, analysis, "
                     "embedding sync, or deletion is in progress."
                 ),
-            ):
+            )
+            with reads.track():
                 return await self._run_agent_with_lease(
                     repo_id=repo_id,
                     clean_q=clean_q,
@@ -907,12 +980,13 @@ class AgentService:
                     eff_tools=eff_tools,
                     eff_multi=eff_multi,
                     db=db,
+                    user_id=user_id,
                     conversation_id=conversation_id,
                     started=started,
                     deadline=deadline,
                 )
         finally:
-            admission_lease.release()
+            reads.release_when_idle(admission_lease, read_lease)
 
     async def _run_agent_with_lease(
         self,
@@ -924,6 +998,7 @@ class AgentService:
         eff_tools: int,
         eff_multi: bool,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         conversation_id: Optional[UUID],
         started: float,
         deadline: float,
@@ -937,9 +1012,14 @@ class AgentService:
         repo_full_name = ""
 
         try:
+            if current_task is not None:
+                register_active_agent_run(run_id, current_task, repo_id=repo_id)
             # Pre-flight validation + FOR SHARE repository check + initial run commit bounded by deadline
+            ret_kwargs: Dict[str, Any] = {}
+            if user_id is not None:
+                ret_kwargs["user_id"] = user_id
             repo, _ = await _await_with_deadline(
-                self.retriever.validate_repository_for_rag(repo_id, db),
+                self.retriever.validate_repository_for_rag(repo_id, db, **ret_kwargs),
                 deadline,
             )
             repo_res = await _await_with_deadline(
@@ -949,7 +1029,7 @@ class AgentService:
                 deadline,
             )
             locked_repo = repo_res.scalar_one_or_none()
-            if locked_repo is None:
+            if locked_repo is None or (user_id is not None and locked_repo.user_id != user_id):
                 await db.rollback()
                 raise RepositoryNotFoundError(f"Repository '{repo_id}' not found.")
             if locked_repo.status in DELETING_REPOSITORY_STATUSES:
@@ -958,9 +1038,21 @@ class AgentService:
                     "Repository is pending or undergoing deletion and cannot be queried."
                 )
 
+            if conversation_id is not None:
+                conv = await _await_with_deadline(db.get(Conversation, conversation_id), deadline)
+                if conv is None or (user_id is not None and conv.user_id != user_id):
+                    await db.rollback()
+                    raise ConversationNotFoundError(f"Conversation '{conversation_id}' not found.")
+                if conv.repository_id != locked_repo.id:
+                    await db.rollback()
+                    raise RagInputError(
+                        "Conversation belongs to a different repository than the requested target."
+                    )
+
             repo_full_name = locked_repo.full_name
             run_row = AgentRun(
                 id=run_id,
+                user_id=user_id,
                 repository_id=locked_repo.id,
                 conversation_id=conversation_id,
                 query=clean_q,
@@ -976,9 +1068,8 @@ class AgentService:
                 model_name=self.llm_client.model,
             )
             run_attempted = True
-            if current_task is not None:
-                register_active_agent_run(run_id, current_task, repo_id=locked_repo.id)
             db.add(run_row)
+            # This committed running row is the restart record for all subsequent work.
             await _await_with_deadline(db.commit(), deadline)
             # Commit ends any FOR SHARE snapshot on PostgreSQL; keep locked_repo accessible
             repo = locked_repo
@@ -1069,12 +1160,16 @@ class AgentService:
                         "sources": [],
                     }
 
+                rag_kwargs: Dict[str, Any] = {}
+                if user_id is not None:
+                    rag_kwargs["user_id"] = user_id
                 rag_res = await _await_with_deadline(
                     self.rag_service.ask_question(
                         repo_id=repo.id,
                         query=clean_q,
                         db=db,
                         conversation_id=conversation_id,
+                        **rag_kwargs,
                     ),
                     deadline,
                 )
@@ -1414,6 +1509,7 @@ class AgentService:
         repo_id: UUID,
         query: str,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         requested_agent: str = "auto",
         conversation_id: Optional[UUID] = None,
         max_steps: Optional[int] = None,
@@ -1432,9 +1528,14 @@ class AgentService:
             max_steps=max_steps,
             max_tool_calls=max_tool_calls,
         )
+        run_id = uuid.uuid4()
+        current_task = asyncio.current_task()
         admission_lease = self._reserve_run_slot()
         read_lease: Optional[RepositoryReadLease] = None
+        reads = AgentVectorReads()
         try:
+            if current_task is not None:
+                register_active_agent_run(run_id, current_task, repo_id=repo_id)
             read_lease = acquire_repository_read_lease(
                 repo_id,
                 conflict_message=(
@@ -1449,10 +1550,14 @@ class AgentService:
             )
 
             try:
-                repo, _ = await _await_with_deadline(
-                    self.retriever.validate_repository_for_rag(repo_id, db),
-                    deadline,
-                )
+                with reads.track():
+                    ret_kwargs: Dict[str, Any] = {}
+                    if user_id is not None:
+                        ret_kwargs["user_id"] = user_id
+                    repo, _ = await _await_with_deadline(
+                        self.retriever.validate_repository_for_rag(repo_id, db, **ret_kwargs),
+                        deadline,
+                    )
                 repo_res = await _await_with_deadline(
                     db.execute(
                         select(Repository).where(Repository.id == repo.id).with_for_update(read=True)
@@ -1460,7 +1565,7 @@ class AgentService:
                     deadline,
                 )
                 locked_repo = repo_res.scalar_one_or_none()
-                if locked_repo is None:
+                if locked_repo is None or (user_id is not None and locked_repo.user_id != user_id):
                     await db.rollback()
                     raise RepositoryNotFoundError(f"Repository '{repo_id}' not found.")
                 if locked_repo.status in DELETING_REPOSITORY_STATUSES:
@@ -1468,6 +1573,16 @@ class AgentService:
                     raise RepositoryBusyError(
                         "Repository is pending or undergoing deletion and cannot be queried."
                     )
+                if conversation_id is not None:
+                    conv = await _await_with_deadline(db.get(Conversation, conversation_id), deadline)
+                    if conv is None or (user_id is not None and conv.user_id != user_id):
+                        await db.rollback()
+                        raise ConversationNotFoundError(f"Conversation '{conversation_id}' not found.")
+                    if conv.repository_id != locked_repo.id:
+                        await db.rollback()
+                        raise RagInputError(
+                            "Conversation belongs to a different repository than the requested target."
+                        )
                 repo_id_val = locked_repo.id
                 repo_full_name_val = locked_repo.full_name
                 await db.rollback()
@@ -1492,23 +1607,25 @@ class AgentService:
                 max_tool_calls=eff_tools,
                 enable_multi_agent=eff_multi,
                 deadline_monotonic=deadline,
-                run_id=uuid.uuid4(),
+                run_id=run_id,
                 started_perf=started_perf,
+                user_id=user_id,
                 _admission_lease=admission_lease,
                 _read_lease=read_lease,
             )
         except BaseException:
-            if read_lease is not None:
-                read_lease.release()
-            admission_lease.release()
+            reads.release_when_idle(admission_lease, read_lease)
             raise
+        finally:
+            if current_task is not None:
+                unregister_active_agent_run(run_id, current_task)
 
     def iter_sse_events(
         self,
         prepared: PreparedAgentStream,
         *,
         is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
-    ) -> AsyncIterator[str]:
+    ) -> _ManagedSseStream:
         """
         Return a managed SSE async iterator executing run initialization, routing, LangGraph
         nodes/RAG bypass, and persistence under transferred admission & repository read leases.
@@ -1528,6 +1645,7 @@ class AgentService:
             admission_lease, read_lease = prepared.consume_leases()
             if admission_lease is None:
                 admission_lease = self._reserve_run_slot()
+            reads = AgentVectorReads()
 
             async def _cancel_and_drain_bg_task() -> Tuple[bool, bool]:
                 """Cancel (at most once) and bound-drain `task`, returning `(task_finished, drain_was_cancelled)`."""
@@ -1550,20 +1668,22 @@ class AgentService:
                     pass
                 return task.done(), drain_cancelled
 
+            def _release_leases() -> None:
+                nonlocal read_lease, admission_lease
+                if admission_lease is not None:
+                    reads.release_when_idle(admission_lease, read_lease)
+                    admission_lease = None
+                    read_lease = None
+
             def _on_bg_task_done(done_task: asyncio.Task[Any]) -> None:
                 unregister_active_agent_run(run_id, done_task)
-                if current_sse_task is not None:
-                    unregister_active_agent_run(run_id, current_sse_task)
-                if read_lease is not None:
-                    read_lease.release()
-                if admission_lease is not None:
-                    admission_lease.release()
+                _release_leases()
 
             async def _on_step(trace: AgentStepTrace) -> None:
                 await queue.put(("step", _step_trace_to_dict(trace)))
 
             async def _exec_pipeline() -> None:
-                async with session_factory() as exec_db:
+                async with _OwnedSession(session_factory()) as exec_db:
                     exec_repo_res = await _await_with_deadline(
                         exec_db.execute(
                             select(Repository)
@@ -1573,7 +1693,9 @@ class AgentService:
                         prepared.deadline_monotonic,
                     )
                     exec_repo = exec_repo_res.scalar_one_or_none()
-                    if exec_repo is None:
+                    if exec_repo is None or (
+                        prepared.user_id is not None and exec_repo.user_id != prepared.user_id
+                    ):
                         await exec_db.rollback()
                         raise RepositoryNotFoundError("Target repository was not found.")
                     if exec_repo.status in DELETING_REPOSITORY_STATUSES:
@@ -1696,12 +1818,16 @@ class AgentService:
                                 },
                             )
                         )
+                        rag_kwargs: Dict[str, Any] = {}
+                        if prepared.user_id is not None:
+                            rag_kwargs["user_id"] = prepared.user_id
                         rag_res = await _await_with_deadline(
                             self.rag_service.ask_question(
                                 repo_id=exec_repo.id,
                                 query=prepared.query,
                                 db=exec_db,
                                 conversation_id=prepared.conversation_id,
+                                **rag_kwargs,
                             ),
                             prepared.deadline_monotonic,
                         )
@@ -1971,13 +2097,16 @@ class AgentService:
 
             async def _task_runner() -> None:
                 try:
-                    await _exec_pipeline()
+                    with reads.track():
+                        await _exec_pipeline()
                 except BaseException as exc:
                     await queue.put(("exc", exc))
                 finally:
                     await queue.put(("eof", None))
 
             try:
+                if current_sse_task is not None:
+                    register_active_agent_run(run_id, current_sse_task, repo_id=prepared.repository_id)
                 if read_lease is None:
                     read_lease = acquire_repository_read_lease(
                         prepared.repository_id,
@@ -1990,7 +2119,7 @@ class AgentService:
 
                 _remaining_timeout(prepared.deadline_monotonic)
 
-                async with session_factory() as init_db:
+                async with _OwnedSession(session_factory()) as init_db:
                     repo_res = await _await_with_deadline(
                         init_db.execute(
                             select(Repository)
@@ -2000,7 +2129,9 @@ class AgentService:
                         prepared.deadline_monotonic,
                     )
                     repo = repo_res.scalar_one_or_none()
-                    if repo is None:
+                    if repo is None or (
+                        prepared.user_id is not None and repo.user_id != prepared.user_id
+                    ):
                         await init_db.rollback()
                         terminal_handled = True
                         yield _format_sse("error", {"detail": "Target repository was not found."})
@@ -2020,6 +2151,7 @@ class AgentService:
 
                     run_row = AgentRun(
                         id=run_id,
+                        user_id=prepared.user_id,
                         repository_id=repo.id,
                         conversation_id=prepared.conversation_id,
                         query=prepared.query,
@@ -2035,8 +2167,6 @@ class AgentService:
                         model_name=self.llm_client.model,
                     )
                     run_attempted = True
-                    if current_sse_task is not None:
-                        register_active_agent_run(run_id, current_sse_task, repo_id=repo.id)
                     init_db.add(run_row)
                     await _await_with_deadline(init_db.commit(), prepared.deadline_monotonic)
 
@@ -2116,42 +2246,29 @@ class AgentService:
                         error_message="Agent stream exited unexpectedly.",
                         elapsed_ms=max(0, int((time.perf_counter() - started) * 1000)),
                     )
-            except _SseClientDisconnected:
-                drained, drain_cancelled = await _cancel_and_drain_bg_task()
-                if run_attempted and not terminal_handled:
-                    terminal_handled = True
-                    elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
-                    err_msg = (
-                        "Agent execution was cancelled."
-                        if drained
-                        else "Agent execution cancelled; background cleanup exceeded drain deadline."
-                    )
-                    await self._persist_terminal_fallback(
-                        run_id=run_id,
-                        status="cancelled",
-                        error_message=err_msg,
-                        elapsed_ms=elapsed_ms,
-                    )
+            except (_SseClientDisconnected, asyncio.CancelledError, GeneratorExit) as cancel_exc:
+                # If disconnect arrives inside __anext__, Starlette's task group
+                # will keep cancelling every await until the sender exits.
+                with CancelScope(shield=True):
+                    drained, drain_cancelled = await _cancel_and_drain_bg_task()
+                    if run_attempted and not terminal_handled:
+                        terminal_handled = True
+                        err_msg = (
+                            "Agent execution was cancelled."
+                            if drained
+                            else "Agent execution cancelled; background cleanup exceeded drain deadline."
+                        )
+                        await self._persist_terminal_fallback(
+                            run_id=run_id,
+                            status="cancelled",
+                            error_message=err_msg,
+                            elapsed_ms=max(0, int((time.perf_counter() - started) * 1000)),
+                        )
+                if not isinstance(cancel_exc, _SseClientDisconnected):
+                    raise
                 if drain_cancelled:
                     raise asyncio.CancelledError("SSE request cancelled while draining disconnect cleanup.")
                 return
-            except (asyncio.CancelledError, GeneratorExit) as cancel_exc:
-                drained, _drain_cancelled = await _cancel_and_drain_bg_task()
-                if run_attempted and not terminal_handled:
-                    terminal_handled = True
-                    elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
-                    err_msg = (
-                        "Agent execution was cancelled."
-                        if drained
-                        else "Agent execution cancelled; background cleanup exceeded drain deadline."
-                    )
-                    await self._persist_terminal_fallback(
-                        run_id=run_id,
-                        status="cancelled",
-                        error_message=err_msg,
-                        elapsed_ms=elapsed_ms,
-                    )
-                raise cancel_exc
             except Exception as outer_exc:
                 drained, drain_cancelled = await _cancel_and_drain_bg_task()
                 is_timeout = isinstance(outer_exc, (asyncio.TimeoutError, TimeoutError)) or (
@@ -2200,10 +2317,7 @@ class AgentService:
                         unregister_active_agent_run(run_id, task)
                     if current_sse_task is not None:
                         unregister_active_agent_run(run_id, current_sse_task)
-                    if read_lease is not None:
-                        read_lease.release()
-                    if admission_lease is not None:
-                        admission_lease.release()
+                    _release_leases()
 
 
         return _ManagedSseStream(prepared, _iter_sse_inner)
@@ -2213,12 +2327,15 @@ class AgentService:
         *,
         db: AsyncSession,
         repository_id: Optional[UUID] = None,
+        user_id: Optional[UUID] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         """List stored agent runs ordered newest-first."""
         stmt = select(AgentRun, Repository.full_name).join(
             Repository, AgentRun.repository_id == Repository.id
         )
+        if user_id is not None:
+            stmt = stmt.where(AgentRun.user_id == user_id)
         if repository_id is not None:
             stmt = stmt.where(AgentRun.repository_id == repository_id)
         stmt = stmt.order_by(desc(AgentRun.created_at), desc(AgentRun.id)).limit(max(1, min(int(limit), 200)))
@@ -2257,10 +2374,15 @@ class AgentService:
         return items
 
     @staticmethod
-    async def get_run_detail(run_id: UUID, db: AsyncSession) -> Dict[str, Any]:
+    async def get_run_detail(
+        run_id: UUID,
+        db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
+    ) -> Dict[str, Any]:
         """Return full stored AgentRun detail including steps, findings, and source references."""
         run = await db.get(AgentRun, run_id)
-        if run is None:
+        if run is None or (user_id is not None and run.user_id != user_id):
             raise AgentRunNotFoundError(f"Agent run '{run_id}' not found.")
 
         repo = await db.get(Repository, run.repository_id)
@@ -2319,20 +2441,24 @@ class AgentService:
         }
 
     @staticmethod
-    async def delete_run(run_id: UUID, db: AsyncSession) -> None:
+    async def delete_run(
+        run_id: UUID,
+        db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
+    ) -> None:
         """
-        Safely delete a non-active `AgentRun`.
-        Policy (Group B2): rejects deletion of any `running` run with `AgentRunBusyError`
-        (HTTP 409 Conflict) and acquires row-level `FOR UPDATE` locking to serialize cleanly
-        against concurrent terminal state commits.
+        Safely delete a non-active `AgentRun` owned by `user_id` when supplied.
+        When `user_id` is provided, verifies existence and ownership BEFORE checking active-run
+        conflict so cross-user requests cannot probe active runs via HTTP 409.
         """
-        if is_agent_run_active(run_id):
+        if user_id is None and is_agent_run_active(run_id):
             raise AgentRunBusyError("Cannot delete an active agent run while execution is in progress.")
 
         run = (
             await db.execute(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
         ).scalar_one_or_none()
-        if run is None:
+        if run is None or (user_id is not None and run.user_id != user_id):
             await db.rollback()
             raise AgentRunNotFoundError(f"Agent run '{run_id}' not found.")
         if run.status == "running" or is_agent_run_active(run_id):
@@ -2344,26 +2470,26 @@ class AgentService:
 
     @staticmethod
     async def recover_interrupted_runs(session: AsyncSession) -> int:
-        """Mark any Phase 6 AgentRun left in `running` state after crash/restart as `failed`."""
-        stuck = (
-            await session.execute(select(AgentRun).where(AgentRun.status == "running"))
-        ).scalars().all()
-        now = datetime.now(timezone.utc)
-        for row in stuck:
-            is_grounded, g_status, is_abstained, ev_avail = normalize_agent_grounding(
-                evidence_available=bool(row.evidence_available),
+        """Reconcile durable execution markers before accepting work on a fresh worker.
+
+        Both execution paths commit 'running' before starting inference. Process exit
+        loses in-memory retries and their intended outcome. PostgreSQL rechecks the
+        predicate after lock contention so recovery cannot replace a terminal winner.
+        """
+        result = await session.execute(
+            update(AgentRun)
+            .where(AgentRun.status == "running")
+            .values(
+                status="failed",
                 grounded=False,
                 grounding_status=GROUNDING_UNGROUNDED,
                 abstained=False,
-                status="failed",
+                error_message="Agent execution interrupted by server restart.",
+                completed_at=datetime.now(timezone.utc),
             )
-            row.evidence_available = ev_avail
-            row.grounded = is_grounded
-            row.grounding_status = g_status
-            row.abstained = is_abstained
-            row.status = "failed"
-            row.error_message = "Agent execution interrupted by server restart."
-            row.completed_at = now
-        if stuck:
+            .returning(AgentRun.id)
+        )
+        recovered = result.scalars().all()
+        if recovered:
             await session.commit()
-        return len(stuck)
+        return len(recovered)

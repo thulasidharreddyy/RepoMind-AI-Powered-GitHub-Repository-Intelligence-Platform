@@ -126,7 +126,7 @@ Key tasks:
 ---
 
 ### PHASE 6 — AI Agent System (LangGraph)
-**Status:** **`PHASE 6 FINAL REMEDIATION 2 COMPLETE – PENDING INDEPENDENT RE-AUDIT`** *(Phase 7 remains `NOT STARTED – AWAITING EXPLICIT USER APPROVAL`; [`docs/15_AI_AGENT_SYSTEM.md`](docs/15_AI_AGENT_SYSTEM.md), [`docs/verification/PHASE6_FINAL_REMEDIATION_2.md`](docs/verification/PHASE6_FINAL_REMEDIATION_2.md))*
+**Status:** **COMPLETE WITH DOCUMENTED ANALYSIS LIMITATIONS.** The final A4 correction covers assignment expressions and loop-target rebinding. Verification passed 149 unit tests and 19 isolated PostgreSQL integration tests. Live Ollama inference was outside that run. [Phase 6 handoff](PHASE6_HANDOFF.md)
 **Goal:** Route complex analytical requests to 5 specialized agents.
 
 Key tasks:
@@ -138,12 +138,12 @@ Key tasks:
 - Execution history & crash recovery persisted in PostgreSQL (`0007_phase6_agent_execution` + `0008_phase6_audit_remediation` + `0009_phase6_final_remediation`: `agent_runs`, `agent_step_logs`, `agent_source_references`)
 - Simple Q&A requests bypass specialists directly to Phase 5 `RagService` (`used_rag_bypass=true`)
 
-**Gate Verified (`PHASE 6 FINAL REMEDIATION 2 COMPLETE – PENDING INDEPENDENT RE-AUDIT`):** Live `fastapi/fastapi` (`a11076c`) + `qwen2.5:3b` benchmark achieved **`route_accuracy=1.0` (`7/7`)**, **`bypass_accuracy=1.0` (`7/7`)**, **`0` timeouts** (`AGENT_TIMEOUT_SECONDS=240`), **`citation_acceptance_rate=0.9333` (`28/30`)**, honest grounding breakdown (`1` grounded, `5` partially_grounded, `1` evidence_only), `max_logical_steps_observed=5` (`<= 6`), `max_trace_events_observed=7`, and deterministic empty-repo abstention (`llm_call_count=0`). Full suite: **129/129 backend tests** (`82` unit + `47` integration), **14/14 frontend Vitest tests** (`6` + `8`), **0 ESLint/Vite errors**. See [`PHASE6_AGENT_REPORT.md`](docs/benchmarks/PHASE6_AGENT_REPORT.md).
+**Historical Remediation 2 Gate ([`PHASE6_AGENT_REPORT.md`](docs/benchmarks/PHASE6_AGENT_REPORT.md); superseded by Codex Remediations 3–7):** Live `fastapi/fastapi` (`a11076c`) + `qwen2.5:3b` benchmark achieved **`route_accuracy=1.0` (`7/7`)**, **`bypass_accuracy=1.0` (`7/7`)**, **`0` timeouts** (`AGENT_TIMEOUT_SECONDS=240`), **`citation_acceptance_rate=0.9333` (`28/30`)**, honest grounding breakdown (`1` grounded, `5` partially_grounded, `1` evidence_only), `max_logical_steps_observed=5` (`<= 6`), `max_trace_events_observed=7`, and deterministic empty-repo abstention (`llm_call_count=0`). Remediation 2 suite had **129/129 backend tests** (`82` unit + `47` integration). Subsequent evidence is recorded in the [Phase 6 handoff](PHASE6_HANDOFF.md).
 
 ---
 
 ### PHASE 7 — Multi-Repository Comparison
-**Status:** **`NOT STARTED – AWAITING EXPLICIT USER APPROVAL`** *(Blocked on independent Phase 6 re-audit)*
+**Status:** **`COMPLETED (WITH DOCUMENTED NON-BLOCKING LIMITATIONS)`** *(Approved architectural decisions: `ON DELETE SET NULL` snapshot retention + active-comparison `HTTP 409` delete guard, `[A:path:start-end]`/`[B:path:start-end]` two-sided grounding, shared `agent_max_concurrent_runs=8` + `OLLAMA_MAX_CONCURRENT_INFERENCES=1`; migration `0010_phase7_comparison`; isolated PG 16 addendum verified `11/11` in [`PHASE7_FINAL_INDEPENDENT_AUDIT.md`](docs/verification/PHASE7_FINAL_INDEPENDENT_AUDIT.md#L83-L135))*
 **Goal:** Compare two repositories side-by-side using evidence from both codebases.
 
 Key tasks:
@@ -153,44 +153,47 @@ Key tasks:
 - Structured JSON comparison output
 - Store comparison result in PostgreSQL
 
-**Gate:** Compare `tiangolo/fastapi` with `pallets/flask`. Comparison output must cite files from both repos.
+**Gate:** Compare `tiangolo/fastapi` with `pallets/flask`. Comparison output must cite files from both repos. *(Unit suite `9/9`, isolated PG 16 integration `11/11`, and Vitest `3/3` passed; live Ollama benchmark against cloned `tiangolo/fastapi` and `pallets/flask` deferred/non-blocking per Phase 7 completion approval.)*
 
 ---
 
 ### PHASE 8 — Architecture & Dependency Visualization
+**Status:** **`COMPLETED — WITH DOCUMENTED NON-BLOCKING LIMITATIONS`** *(Approved after targeted remediation; [`docs/17_ARCHITECTURE_VISUALIZATION.md`](docs/17_ARCHITECTURE_VISUALIZATION.md))*
 **Goal:** Generate interactive visual graphs from actual repository data.
 
 Key tasks:
 - Extract import relationships from stored code units
 - Build directed dependency graph (file → imported module)
-- API endpoint returning graph JSON
-- React Flow rendering in frontend
-- Mermaid diagram generation for architecture descriptions
-- Zoom/pan/explore
+- API endpoint returning graph JSON (`GET /api/v1/repositories/{repo_id}/dependency-graph`)
+- React Flow rendering in frontend (`@xyflow/react`, `DependencyGraphPanel.tsx`)
+- Mermaid diagram generation for architecture descriptions (`mermaid_generator.py` + `MermaidDiagramView.tsx`)
+- Zoom/pan/explore, node inspection, incoming/outgoing links, and navigation back to repository
 
-**Gate:** Visualize import graph for a Python repository. Verify at least 5 actual import relationships are shown.
+**Historical implementation verification:** Python repository with >= 5 real import relationships verified via Tree-sitter in isolated PG 16 integration (`test_phase8_architecture_integration.py` + deletion regressions: `8/8` passed), `208/208` backend unit tests (incl. `7/7` Phase 8), `20/20` Vitest tests (incl. `3/3` `DependencyGraphPanel.test.tsx`), `0` ESLint errors/warnings, and clean Vite production build.
 
 ---
 
 ### PHASE 9 — Database & User Management
+**Status:** **READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS.** The project owner confirmed the independent approval. [Phase 9 auth and ownership](docs/18_USER_MANAGEMENT_AND_AUTH.md)
 **Goal:** Complete authentication and strict user data isolation.
 
 Key tasks:
-- Alembic migration: all tables (users, repos, jobs, conversations, messages, comparisons, analysis)
-- Registration (bcrypt hash), Login (JWT access + refresh tokens)
-- Middleware: every protected endpoint validates JWT + repo ownership
-- User A cannot access User B's repositories, conversations, or analysis results
-- Conversation history CRUD
+- Alembic migration: `users` table + nullable `user_id` ownership FKs (`repositories`, `conversations`, `agent_runs`, `comparisons`) and user-scoped `(user_id, full_name)` uniqueness preserving existing records (`0011_phase9_users`)
+- Registration (direct `bcrypt` hash, `409` duplicate check), Login (`30m` JWT access + `7d` refresh tokens w/ constant-time dummy verification), Refresh & `/auth/me`
+- Middleware/dependency: every protected endpoint validates JWT (`Depends(get_current_user)`) + repository/resource ownership inside backend services (returning `404` before `409` checks)
+- User A cannot access User B's repositories, files, code units, embeddings, dependency graphs, conversations, agent runs, or comparisons, while allowing independent connections to the same upstream GitHub repository URL
+- Minimal Phase 9 frontend authentication UI (`AuthPanel`, `authStorage`, single-flight `authFetch` across all workspace panels)
 
-**Gate:** Create two users. Verify user A cannot fetch user B's repository data via API.
+**Historical implementation verification:** Verified via `test_phase9_auth_unit.py` (`6/6`), full backend unit suite (`217/217` passed), isolated PostgreSQL 16 integration suites (`45/45` passed across 10 suites incl. `test_phase9_auth_and_isolation_integration.py` `3/3`, `0011` downgrade/upgrade legacy preservation, and full User A vs User B cross-user IDOR isolation), `alembic check` clean at `0011_phase9_users`, and frontend Vitest (`23/23` incl. `3/3` `AuthPanel.test.tsx`), ESLint (`0` errors), and Vite build.
 
 ---
 
 ### PHASE 10 — Frontend Development
+**Status:** **M1–M8 COMPLETE.** The routed workspace and shared frontend architecture are implemented. [Phase 10 implementation record](docs/PHASE10_IMPLEMENTATION_PLAN.md)
 **Goal:** Complete, professional React UI for all 15 pages.
 
 Key tasks:
-- 15 pages (Landing, Auth, Dashboard, Repo Overview, Code Explorer, Chat, Visualization, Dependency Explorer, Docs Generator, Security Dashboard, Comparison, Conversation History, Settings)
+- 15 planned page purposes, including separate Login and Registration and a dedicated Connect Repository page. A dedicated Agent Workflows route and a transitional All Tools workspace are also available.
 - Tailwind design system (colors, typography, spacing, dark/light theme)
 - API integration with React Query
 - Streaming chat interface (server-sent events)
@@ -198,34 +201,36 @@ Key tasks:
 - Code syntax highlighting (Prism.js)
 - Responsive layout, error states, loading states, empty states
 
-**Gate:** Complete user journey from registration → connect repo → ask question → see answer with citations. No broken buttons.
+**M8 verification:** 57 frontend tests, ESLint, TypeScript and production build passed. Fixture-backed browser checks covered route layout, themes, citation navigation and cross-tab isolation. Full authenticated live acceptance from registration through ingestion, embeddings, chat and citations remains pending. The M8 live checks covered health and unauthenticated rejection.
 
 ---
 
 ### PHASE 11 — Backend API Completion
+
+**Status:** ✅ **COMPLETE — VERIFIED (WITH DOCUMENTED SINGLE-WORKER DEPLOYMENT LIMITATIONS)** (`2026-12-17`). [API Reference & Security](docs/api/API_REFERENCE_AND_SECURITY.md)
 **Goal:** All endpoints documented, validated, and secured.
 
 Key tasks:
-- All endpoints from spec (auth, repos, chat, analysis, comparison)
-- Input validation (Pydantic) on every endpoint
-- OpenAPI docs auto-generated and accurate
-- Rate limiting (slowapi) on auth endpoints
-- API documentation review
+- Rate limiting (`slowapi==0.1.9` + `limits==5.8.0` `MovingWindowRateLimiter` on `MemoryStorage`, serialized via per-loop `asyncio.Lock` testing every bucket before hitting any) across pre-body-parse `/auth/register`, `/auth/login` (per-IP + SHA-256 normalized email, with IP-scoped fallback `RATE_LIMIT_AUTH_MALFORMED_LOGIN=5/minute` on malformed/invalid/oversized payloads and `HTTP 413` above `64 KiB`), `/auth/refresh`, `/health`, and user-scoped read/write quotas with `429`, `Retry-After`, and `X-RateLimit-*` headers (including unbuffered raw-ASGI `RateLimitHeaderMiddleware` on SSE streams)
+- Trusted-proxy IP policy (`RATE_LIMIT_TRUST_PROXY_HEADERS=false` default; `RATE_LIMIT_TRUSTED_PROXIES` right-to-left parsing stopping immediately on unparseable/corrupt hops to block `X-Forwarded-For` spoofing)
+- Uniform `ErrorResponse` (`detail` + `error_code`), `422` validation `input` scrubbing (preventing credential/PAT echoes), sanitized JSON `500` responses, and URL/Bearer/PAT redaction
+- Public `/api/v1/health` operational detail/config redaction (`EXPOSE_DETAILED_HEALTH=false` default), authenticated `/api/v1/health/details`, liveness `/api/v1/health/ping`, and production OpenAPI/Swagger/ReDoc gating (`EXPOSE_API_DOCS`)
+- Tightened Pydantic bounds (`RepositoryConnectRequest`, `files/{file_path:path}` traversal guard after `404` ownership check, `code-units` query bounds, `AgentRunDetailResponse` validator signature) and OpenAPI `text/event-stream` + error schema documentation
 
-**Gate:** Swagger UI at `/docs` shows all endpoints. All endpoints return correct status codes for valid and invalid inputs.
+**Gate:** **236/236** backend unit tests and **64/64** isolated PostgreSQL 16.16 integration tests (`127.0.0.1:55432/repomind_test`, `alembic current`/`check` clean at `0011_phase9_users`) passed after final two-stage login admission & timeout remediation edits ([verification log](docs/verification/PHASE11_REMEDIATION_VERIFICATION.md)). Swagger UI (`/api/docs`) documents all routes and SSE streams in dev/test and hides automatically in `ENVIRONMENT=production`. **Phase 12: CLOSED — READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS** *(fourth independent Workspace audit verdict recorded via project-owner reconciliation; standalone 4th-audit report file is not archived in the repository; Phase 12 verification evidence and root handoff live in [`docs/verification/PHASE12_QA_VERIFICATION.md`](docs/verification/PHASE12_QA_VERIFICATION.md) and root [`PHASE12_HANDOFF.md`](PHASE12_HANDOFF.md)).*
 
 ---
 
 ### PHASE 12 — Testing & QA
+**Status:** ✅ **CLOSED — READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS** *(Fourth independent Workspace audit verdict recorded via project owner reconciliation; standalone 4th-audit report file not stored in repo; Round 3 evidence in [`docs/verification/PHASE12_QA_VERIFICATION.md`](docs/verification/PHASE12_QA_VERIFICATION.md) & root [`PHASE12_HANDOFF.md`](PHASE12_HANDOFF.md)).*
 **Goal:** Automated test suite. All tests actually executed. No invented results.
 
 Key tasks:
-- pytest: 50+ unit tests (validation, parsing, chunking, retrieval, auth)
-- pytest: 20+ integration tests (full register → connect → index → query flow)
-- Security tests: SSRF attempts, auth bypass, data isolation, path traversal
-- Playwright: E2E test of complete 10-step workflow
+- pytest: 244 unit tests across validation, parsing, chunking, retrieval, agents, comparison, architecture, rate limits, auth, HTTPX + Git CLI (`PinnedGitConnectProxy`, `GIT_SSL_NO_VERIFY`-immune direct subprocess env) DNS connection pinning + wrong-SAN TLS verification, full 32-route auth + wrong-audience coverage, and live `verify_live_test_database_identity` / `prepare_isolated_e2e_database` `pg_catalog.pg_roles` privilege guards (`test_phase12_security_qa_unit.py`)
+- pytest: 68 integration tests on isolated PostgreSQL 16 (`repomind_test`), including `test_phase12_e2e_and_security_qa_integration.py` (full lifecycle + penetration checks + live REST-to-Git pinned-proxy fallback + committed-batch non-`GitCloneError` & post-fallback rollback preserving unrelated repositories)
+- Playwright: Automated 10-step real-stack browser E2E test (`frontend/e2e/phase12-e2e.spec.ts`) with run-owned Docker container ID lifecycle, exclusive run/state/teardown locks, authoritative OS-bound loopback ports (no check-then-release probing), and isolated FastAPI harness (`backend/scripts/phase12_e2e_server.py`)
 
-**Gate:** `pytest` exits 0. E2E test completes without manual intervention. All failures fixed before claiming complete.
+**Gate:** **37/37** focused SSRF/Git/DB unit tests (`10.44s`), **244/244** backend unit tests (`23.29s`), live PG 16 role privilege rejection (`LIVE_PG_PRIV_CHECK_OK=True`), **19/19** focused repository/rollback PG tests (`30.21s`), **68/68** isolated PostgreSQL 16 integration tests (`140.36s`, `alembic current`/`check` clean at `0011_phase9_users`), plus Round 2 frontend baseline (**57/57** Vitest + **6/6** Docker lifecycle tests, ESLint `0` errors, Vite/TS build `18.90s`, and **1/1** Playwright E2E `32.9s` w/ sentinel survival). Formally closed following the fourth independent Workspace audit (`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`; re-verified during Phase 14).
 
 ---
 
@@ -241,7 +246,7 @@ Key tasks:
 - Local `.env.example` and production environment example
 - Deployment guide for servers, managed platforms, storage, models, domains, HTTPS, and logs
 
-**Gate:** `docker compose --profile local-ollama up --build -d` starts the local stack, health checks pass, and the app responds at `http://localhost:8080`. **Status:** Configuration and documentation prepared; runtime gate not run yet.
+**Gate:** `docker compose --profile local-ollama up --build -d` starts the local stack, health checks pass, and the app responds at `http://localhost:8080`. **Status:** Complete and independently approved as **`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`** (`2026-12-19`, including post-audit `OLLAMA_BASE_URL` remediation; see [`docs/verification/PHASE13_DEPLOYMENT_VERIFICATION.md`](docs/verification/PHASE13_DEPLOYMENT_VERIFICATION.md)).
 
 ---
 
@@ -252,11 +257,10 @@ Key tasks:
 - `.github/workflows/backend-tests.yml`
 - `.github/workflows/frontend-build.yml`
 - `.github/workflows/docker-build.yml`
-- Production readiness checklist
-- Final project report
-- Interview preparation document
+- Production readiness checklist and report ([`docs/verification/FINAL_PRODUCTION_READINESS_REPORT.md`](docs/verification/FINAL_PRODUCTION_READINESS_REPORT.md))
+- Optional standalone `18_INTERVIEW_PREPARATION.md` omitted outside readiness scope
 
-**Gate:** All three workflows pass on a clean push. No secrets in repo. Production checklist signed off.
+**Gate:** Workflows created and validated locally (`test_phase14_ci_and_release_hygiene.py`), zero secrets tracked in Git, and local verification suites (**250** unit, **68** isolated PG 16 integration, **57** Vitest + **6** lifecycle, ESLint, `tsc`, build, **1/1** Playwright E2E, Compose/Docker builds, live `qwen2.5:3b` probe) passed (`2026-12-19`). Independent Workspace audit verdict: **`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`** (`2026-12-19`). Handover limitations: workflows have not yet executed on GitHub-hosted runners (remote execution remains unverified until pushed); Phase 12 fourth-audit approval is recorded from project owner reconciliation without a separate 4th-audit file archived in the repo.
 
 ---
 

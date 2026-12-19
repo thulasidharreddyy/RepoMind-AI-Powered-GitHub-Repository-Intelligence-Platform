@@ -72,8 +72,9 @@ class _CountingSemanticModel:
         return np.array(rows, dtype=np.float32)
 
 
-async def _create_sample_repo(db_session, *, slug: str) -> tuple[Repository, RepositoryFile, RepositoryFile]:
+async def _create_sample_repo(db_session, *, slug: str, user_id=None) -> tuple[Repository, RepositoryFile, RepositoryFile]:
     repo = Repository(
+        user_id=user_id,
         owner="phase4-org",
         name=slug,
         full_name=f"phase4-org/{slug}",
@@ -197,7 +198,7 @@ async def test_real_bge_small_model_repository_indexing_and_retrieval(db_session
 
 @pytest.mark.asyncio
 async def test_incremental_embedding_unchanged_changed_and_stale_cleanup(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """
     Verifies through live API endpoints (`POST/GET /embeddings`) + PostgreSQL + ChromaDB:
@@ -206,7 +207,9 @@ async def test_incremental_embedding_unchanged_changed_and_stale_cleanup(
       3. Modifying one file & ignoring/removing another updates changed vectors cleanly
          while preserving unchanged units and removing stale ChromaDB vectors.
     """
-    repo, f_auth, f_db = await _create_sample_repo(db_session, slug="incremental-sync")
+    repo, f_auth, f_db = await _create_sample_repo(
+        db_session, slug="incremental-sync", user_id=test_user.id
+    )
     fake_model = _CountingSemanticModel(dim=16)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5",
@@ -398,7 +401,7 @@ async def test_interrupted_embedding_and_partial_failure_recovery(db_session, tm
 
 @pytest.mark.asyncio
 async def test_embeddings_api_validation_concurrency_reset_and_disconnect(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """
     Tests:
@@ -413,7 +416,7 @@ async def test_embeddings_api_validation_concurrency_reset_and_disconnect(
     assert (await client.post(f"/api/v1/repositories/{missing_id}/embeddings")).status_code == 404
     assert (await client.delete(f"/api/v1/repositories/{missing_id}/embeddings")).status_code == 404
 
-    repo, _, _ = await _create_sample_repo(db_session, slug="api-guards")
+    repo, _, _ = await _create_sample_repo(db_session, slug="api-guards", user_id=test_user.id)
     repo_id = repo.id
     fake_model = _CountingSemanticModel(dim=16)
     emb_svc = EmbeddingService(

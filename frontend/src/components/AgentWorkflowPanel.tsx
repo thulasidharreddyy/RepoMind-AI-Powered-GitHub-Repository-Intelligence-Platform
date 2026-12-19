@@ -12,6 +12,10 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import Button from '@/components/ui/Button'
+import { motion, useReducedMotion } from 'motion/react'
+import { DocumentView } from '../agents/DocumentView'
+import '../agents/agents.css'
+import { authFetch } from '@/utils/authFetch'
 
 interface RepositorySummary {
   id: string
@@ -104,10 +108,19 @@ const AGENT_MODES: Array<{ value: string; label: string }> = [
 const isAbortError = (err: unknown): boolean =>
   typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError'
 
-export const AgentWorkflowPanel: React.FC = () => {
+export const AgentWorkflowPanel: React.FC<{
+  initialRepoId?: string | null
+  lockRepository?: boolean
+  initialMode?: string
+  onSource?: (repoId: string, source: AgentSourceReference) => void
+}> = ({ initialRepoId = null, lockRepository = false, initialMode = 'auto', onSource }) => {
+  const reduced = useReducedMotion() || document.documentElement.dataset.motion === 'reduce'
+  const [executionStatus, setExecutionStatus] = useState('idle')
+  const [copyNotice, setCopyNotice] = useState('')
+  const preferredRepoRef = useRef(initialRepoId)
   const [repos, setRepos] = useState<RepositorySummary[]>([])
   const [selectedRepoId, setSelectedRepoId] = useState<string>('')
-  const [requestedAgent, setRequestedAgent] = useState<string>('auto')
+  const [requestedAgent, setRequestedAgent] = useState<string>(initialMode)
   const [query, setQuery] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -163,6 +176,8 @@ export const AgentWorkflowPanel: React.FC = () => {
   }, [])
 
   const clearCurrentOutput = useCallback(() => {
+    setExecutionStatus('idle')
+    setCopyNotice('')
     setActiveRunId(null)
     setRoutedAgent(null)
     setRoutingReason(null)
@@ -213,28 +228,40 @@ export const AgentWorkflowPanel: React.FC = () => {
     setHistoryError(null)
 
     try {
-      const resp = await fetch(
+      const resp = await authFetch(
         `/api/v1/agents/runs?repository_id=${encodeURIComponent(repoId)}`,
-        { signal: controller.signal }
+        { signal: controller.signal },
       )
       if (!resp.ok) {
         const body = await resp.json().catch(() => ({}))
         throw new Error(body.detail || `Failed to load agent history (${resp.status})`)
       }
       const data: AgentRunSummary[] = await resp.json()
-      if (!isMountedRef.current || listSeqRef.current !== seq || activeRepoIdRef.current !== repoId) {
+      if (
+        !isMountedRef.current ||
+        listSeqRef.current !== seq ||
+        activeRepoIdRef.current !== repoId
+      ) {
         return
       }
       setRuns(Array.isArray(data) ? data : [])
     } catch (err) {
       if (isAbortError(err)) return
-      if (!isMountedRef.current || listSeqRef.current !== seq || activeRepoIdRef.current !== repoId) {
+      if (
+        !isMountedRef.current ||
+        listSeqRef.current !== seq ||
+        activeRepoIdRef.current !== repoId
+      ) {
         return
       }
       setHistoryError(err instanceof Error ? err.message : String(err))
       setRuns([])
     } finally {
-      if (isMountedRef.current && listSeqRef.current === seq && activeRepoIdRef.current === repoId) {
+      if (
+        isMountedRef.current &&
+        listSeqRef.current === seq &&
+        activeRepoIdRef.current === repoId
+      ) {
         setRunsLoading(false)
       }
     }
@@ -247,14 +274,22 @@ export const AgentWorkflowPanel: React.FC = () => {
     const seq = ++reposSeqRef.current
 
     try {
-      const resp = await fetch('/api/v1/repositories', { signal: controller.signal })
+      const resp = await authFetch('/api/v1/repositories', { signal: controller.signal })
       if (!resp.ok) return
       const data: RepositorySummary[] = await resp.json()
       if (!isMountedRef.current || reposSeqRef.current !== seq) return
       setRepos(data)
+      if (lockRepository) {
+        const id = data.find((r) => r.id === initialRepoId)?.id ?? ''
+        activeRepoIdRef.current = id
+        setSelectedRepoId(id)
+        return
+      }
       if (data.length > 0 && !activeRepoIdRef.current) {
         const preferred =
-          data.find((r) => r.status === 'ready' && r.embedding_status === 'ready') || data[0]
+          data.find((r) => r.id === preferredRepoRef.current) ||
+          data.find((r) => r.status === 'ready' && r.embedding_status === 'ready') ||
+          data[0]
         activeRepoIdRef.current = preferred.id
         setSelectedRepoId(preferred.id)
       }
@@ -263,7 +298,7 @@ export const AgentWorkflowPanel: React.FC = () => {
         /* ignore background refresh failure */
       }
     }
-  }, [])
+  }, [initialRepoId, lockRepository])
 
   useEffect(() => {
     void fetchRepos()
@@ -325,7 +360,7 @@ export const AgentWorkflowPanel: React.FC = () => {
     setError(null)
 
     try {
-      const resp = await fetch(`/api/v1/agents/runs/${encodeURIComponent(runId)}`, {
+      const resp = await authFetch(`/api/v1/agents/runs/${encodeURIComponent(runId)}`, {
         signal: controller.signal,
       })
       if (!resp.ok) {
@@ -341,13 +376,17 @@ export const AgentWorkflowPanel: React.FC = () => {
       ) {
         return
       }
+      setExecutionStatus(detail.status)
       setActiveRunId(detail.id)
       setRoutedAgent(detail.routed_agent)
       setRoutingReason(detail.routing_reason || null)
       setUsedRagBypass(Boolean(detail.used_rag_bypass))
       setEvidenceAvailable(Boolean(detail.evidence_available))
       setGrounded(Boolean(detail.grounded))
-      setGroundingStatus(detail.grounding_status || (detail.abstained ? 'abstained' : detail.grounded ? 'grounded' : 'ungrounded'))
+      setGroundingStatus(
+        detail.grounding_status ||
+          (detail.abstained ? 'abstained' : detail.grounded ? 'grounded' : 'ungrounded'),
+      )
       setAbstained(Boolean(detail.abstained))
       setLogicalSteps(Number(detail.steps_executed || 0))
       setAnswer(detail.final_answer || detail.error_message || '')
@@ -358,7 +397,11 @@ export const AgentWorkflowPanel: React.FC = () => {
       setQuery(detail.query)
     } catch (err) {
       if (isAbortError(err)) return
-      if (!isMountedRef.current || detailSeqRef.current !== seq || activeRepoIdRef.current !== repoAtStart) {
+      if (
+        !isMountedRef.current ||
+        detailSeqRef.current !== seq ||
+        activeRepoIdRef.current !== repoAtStart
+      ) {
         return
       }
       setHistoryError(err instanceof Error ? err.message : String(err))
@@ -380,7 +423,7 @@ export const AgentWorkflowPanel: React.FC = () => {
 
     setHistoryError(null)
     try {
-      const resp = await fetch(`/api/v1/agents/runs/${encodeURIComponent(runId)}`, {
+      const resp = await authFetch(`/api/v1/agents/runs/${encodeURIComponent(runId)}`, {
         method: 'DELETE',
       })
       if (!resp.ok && resp.status !== 204) {
@@ -404,9 +447,7 @@ export const AgentWorkflowPanel: React.FC = () => {
     e.preventDefault()
     const repoAtStart = activeRepoIdRef.current
     const cleanQuery = query.trim()
-    if (!repoAtStart || !cleanQuery || streaming) return
-
-    streamAbortRef.current?.abort()
+    if (!repoAtStart || !cleanQuery || streaming || streamAbortRef.current) return
     const controller = new AbortController()
     streamAbortRef.current = controller
     const seq = ++streamSeqRef.current
@@ -414,10 +455,11 @@ export const AgentWorkflowPanel: React.FC = () => {
     setError(null)
     clearCurrentOutput()
     setStreaming(true)
+    setExecutionStatus('running')
     let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
 
     try {
-      const resp = await fetch('/api/v1/agents/stream', {
+      const resp = await authFetch('/api/v1/agents/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -435,7 +477,11 @@ export const AgentWorkflowPanel: React.FC = () => {
 
       const reader = resp.body.getReader()
       activeReader = reader
-      if (!isMountedRef.current || streamSeqRef.current !== seq || activeRepoIdRef.current !== repoAtStart) {
+      if (
+        !isMountedRef.current ||
+        streamSeqRef.current !== seq ||
+        activeRepoIdRef.current !== repoAtStart
+      ) {
         if (typeof reader.cancel === 'function') {
           await reader.cancel().catch(() => {})
         }
@@ -444,9 +490,14 @@ export const AgentWorkflowPanel: React.FC = () => {
       streamReaderRef.current = reader
       const decoder = new TextDecoder()
       let buffer = ''
+      let completed = false
 
       const processEventBlock = (block: string) => {
-        if (!isMountedRef.current || streamSeqRef.current !== seq || activeRepoIdRef.current !== repoAtStart) {
+        if (
+          !isMountedRef.current ||
+          streamSeqRef.current !== seq ||
+          activeRepoIdRef.current !== repoAtStart
+        ) {
           return
         }
         const lines = block.split('\n')
@@ -476,6 +527,8 @@ export const AgentWorkflowPanel: React.FC = () => {
           const tok = String(payload.token || '')
           setAnswer((prev) => prev + tok)
         } else if (eventName === 'done') {
+          completed = true
+          setExecutionStatus(String(payload.status || 'completed'))
           setActiveRunId((payload.run_id as string | null) ?? null)
           setRoutedAgent(String(payload.routed_agent || ''))
           setRoutingReason(String(payload.routing_reason || ''))
@@ -485,22 +538,28 @@ export const AgentWorkflowPanel: React.FC = () => {
           setGroundingStatus(
             String(
               payload.grounding_status ||
-                (payload.abstained ? 'abstained' : payload.grounded ? 'grounded' : 'evidence_only')
-            )
+                (payload.abstained ? 'abstained' : payload.grounded ? 'grounded' : 'evidence_only'),
+            ),
           )
           setAbstained(Boolean(payload.abstained ?? false))
           setLogicalSteps(Number(payload.steps_executed ?? 0))
           setAnswer(String(payload.answer || ''))
           setFindings(
-            Array.isArray(payload.findings) ? (payload.findings as AgentStructuredFinding[]) : []
+            Array.isArray(payload.findings) ? (payload.findings as AgentStructuredFinding[]) : [],
           )
           setSteps(Array.isArray(payload.steps) ? (payload.steps as AgentStep[]) : [])
-          setSources(Array.isArray(payload.sources) ? (payload.sources as AgentSourceReference[]) : [])
+          setSources(
+            Array.isArray(payload.sources) ? (payload.sources as AgentSourceReference[]) : [],
+          )
           setRejectedCitations(
-            Array.isArray(payload.rejected_citations) ? (payload.rejected_citations as string[]) : []
+            Array.isArray(payload.rejected_citations)
+              ? (payload.rejected_citations as string[])
+              : [],
           )
           void loadRuns(repoAtStart)
         } else if (eventName === 'error') {
+          completed = true
+          setExecutionStatus('failed')
           setError(String(payload.detail || 'Agent execution error.'))
         }
       }
@@ -508,31 +567,51 @@ export const AgentWorkflowPanel: React.FC = () => {
       while (true) {
         const { value, done } = await reader.read()
         if (done) break
-        if (!isMountedRef.current || streamSeqRef.current !== seq || activeRepoIdRef.current !== repoAtStart) {
+        if (
+          !isMountedRef.current ||
+          streamSeqRef.current !== seq ||
+          activeRepoIdRef.current !== repoAtStart
+        ) {
           if (typeof reader.cancel === 'function') {
             await reader.cancel().catch(() => {})
           }
           return
         }
         buffer += decoder.decode(value, { stream: true })
+        buffer = buffer.replace(/\r\n/g, '\n')
         const parts = buffer.split('\n\n')
         buffer = parts.pop() || ''
         for (const p of parts) {
           if (p.trim()) processEventBlock(p)
         }
       }
+      buffer += decoder.decode()
       if (buffer.trim()) processEventBlock(buffer)
+      if (!completed && isMountedRef.current && streamSeqRef.current === seq) {
+        setExecutionStatus('interrupted')
+        throw new Error('Execution interrupted. Review run history before starting another run.')
+      }
     } catch (err) {
       if (isAbortError(err)) return
-      if (!isMountedRef.current || streamSeqRef.current !== seq || activeRepoIdRef.current !== repoAtStart) {
+      if (
+        !isMountedRef.current ||
+        streamSeqRef.current !== seq ||
+        activeRepoIdRef.current !== repoAtStart
+      ) {
         return
       }
+      setExecutionStatus((prev) => (prev === 'interrupted' ? prev : 'failed'))
       setError(err instanceof Error ? err.message : String(err))
     } finally {
+      if (streamAbortRef.current === controller) streamAbortRef.current = null
       if (activeReader && streamReaderRef.current === activeReader) {
         streamReaderRef.current = null
       }
-      if (isMountedRef.current && streamSeqRef.current === seq && activeRepoIdRef.current === repoAtStart) {
+      if (
+        isMountedRef.current &&
+        streamSeqRef.current === seq &&
+        activeRepoIdRef.current === repoAtStart
+      ) {
         setStreaming(false)
       }
     }
@@ -544,7 +623,7 @@ export const AgentWorkflowPanel: React.FC = () => {
   return (
     <section
       aria-label="Phase 6 AI Agents"
-      className="rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900 p-6"
+      className="agent-workbench rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900 p-6"
     >
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex items-center gap-2">
@@ -563,6 +642,11 @@ export const AgentWorkflowPanel: React.FC = () => {
         </Button>
       </div>
 
+      <p className="evidence-note">
+        Python redirect findings can misidentify fixed destinations as user-controlled. Check cited
+        code before relying on a finding. Phase 6 evidence validation has a documented limitation.
+      </p>
+      <p role="status">Execution · {executionStatus}</p>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
         <div>
           <label
@@ -574,10 +658,11 @@ export const AgentWorkflowPanel: React.FC = () => {
           <select
             id="agent-repo-select"
             value={selectedRepoId}
+            disabled={lockRepository}
             onChange={(e) => handleSelectRepo(e.target.value)}
             className="w-full rounded-lg border border-surface-300 dark:border-surface-700 bg-white dark:bg-surface-800 px-3 py-2 text-sm text-surface-900 dark:text-surface-50"
           >
-            <option value="">-- Select repository --</option>
+            <option value="">{lockRepository ? 'Repository unavailable' : 'Select repository'}</option>
             {repos.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.full_name} ({r.status} / emb: {r.embedding_status})
@@ -596,6 +681,7 @@ export const AgentWorkflowPanel: React.FC = () => {
           <select
             id="agent-mode-select"
             value={requestedAgent}
+            disabled={streaming || initialMode !== 'auto'}
             onChange={(e) => setRequestedAgent(e.target.value)}
             className="w-full rounded-lg border border-surface-300 dark:border-surface-700 bg-white dark:bg-surface-800 px-3 py-2 text-sm text-surface-900 dark:text-surface-50"
           >
@@ -608,9 +694,25 @@ export const AgentWorkflowPanel: React.FC = () => {
         </div>
       </div>
 
+      <p className="mode-purpose">
+        {
+          (
+            {
+              auto: 'Automatically routes your question to the supported workflow.',
+              repo_analysis: 'Summarizes repository structure and implementation.',
+              architecture: 'Explains architecture and module relationships.',
+              documentation: 'Drafts documentation from code and docstrings.',
+              bug_analysis: 'Reviews possible defects against available evidence.',
+              security: 'Reviews trust boundaries, injection and authentication concerns.',
+              general_rag: 'Answers directly through code retrieval.',
+            } as Record<string, string>
+          )[requestedAgent]
+        }
+      </p>
       <form onSubmit={handleRunAgent} className="flex gap-2 mb-4">
-        <input
-          type="text"
+        <textarea
+          rows={3}
+          maxLength={4000}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Ask to explain architecture, find security issues, hunt bugs, generate docs..."
@@ -620,12 +722,7 @@ export const AgentWorkflowPanel: React.FC = () => {
         />
         <Button
           type="submit"
-          disabled={
-            !selectedRepoId ||
-            !query.trim() ||
-            streaming ||
-            activeRepo?.status !== 'ready'
-          }
+          disabled={!selectedRepoId || !query.trim() || streaming || activeRepo?.status !== 'ready'}
           className="text-xs px-4 py-2 inline-flex items-center gap-1.5"
         >
           <Send className="w-3.5 h-3.5" />
@@ -633,6 +730,22 @@ export const AgentWorkflowPanel: React.FC = () => {
         </Button>
       </form>
 
+      {streaming && (
+        <button
+          type="button"
+          className="agent-stop"
+          onClick={() => {
+            streamSeqRef.current++
+            streamAbortRef.current?.abort()
+            streamAbortRef.current = null
+            void streamReaderRef.current?.cancel().catch(() => {})
+            setStreaming(false)
+            setExecutionStatus('interrupted')
+          }}
+        >
+          Stop execution
+        </button>
+      )}
       {error && (
         <div
           role="alert"
@@ -683,19 +796,34 @@ export const AgentWorkflowPanel: React.FC = () => {
           {steps.length > 0 && (
             <div>
               <div className="text-xs font-semibold text-surface-600 dark:text-surface-300 mb-1.5">
-                Execution Trace ({logicalSteps > 0 ? `${logicalSteps} logical steps, ` : ''}{steps.length} trace events)
+                Execution Trace ({logicalSteps > 0 ? `${logicalSteps} logical steps, ` : ''}
+                {steps.length} trace events)
               </div>
               <ol className="space-y-1 text-xs text-surface-600 dark:text-surface-300">
                 {steps.map((s) => (
-                  <li key={`${s.step_index}-${s.node_name}-${s.tool_name || ''}`} className="flex items-start gap-2">
-                    <span className="font-mono text-surface-400">#{s.step_index}</span>
+                  <motion.li
+                    initial={reduced ? false : { opacity: 0.4, y: 3 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: reduced ? 0 : 0.15 }}
+                    key={`${s.step_index}-${s.node_name}-${s.tool_name || ''}`}
+                    className="agent-step flex items-start gap-2"
+                  >
+                    <span className="font-mono text-surface-400">
+                      #{s.step_index} · {s.status} {s.agent_name ? '· ' + s.agent_name : ''}
+                    </span>
                     <span className="font-medium text-surface-800 dark:text-surface-200">
                       {s.node_name}
                       {s.tool_name ? `.${s.tool_name}` : ''}
                     </span>
                     <span className="text-surface-500 flex-1">{s.summary}</span>
                     <span className="font-mono text-[11px] text-surface-400">{s.latency_ms}ms</span>
-                  </li>
+                    {s.tool_args_json && (
+                      <details className="tool-arguments">
+                        <summary>Tool arguments</summary>
+                        <pre>{JSON.stringify(s.tool_args_json, null, 2)}</pre>
+                      </details>
+                    )}
+                  </motion.li>
                 ))}
               </ol>
             </div>
@@ -703,14 +831,33 @@ export const AgentWorkflowPanel: React.FC = () => {
 
           {answer && (
             <div className="rounded-md bg-white dark:bg-surface-900 border border-surface-200 dark:border-surface-700 p-3 text-sm text-surface-800 dark:text-surface-100 whitespace-pre-wrap">
-              {answer}
+              <DocumentView text={answer} />
+              {initialMode === 'documentation' && (
+                <>
+                  <button
+                    className="copy-document"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(answer)
+                        setCopyNotice('Documentation copied.')
+                      } catch {
+                        setCopyNotice('Copy unavailable. Select the text to copy manually.')
+                      }
+                    }}
+                  >
+                    Copy documentation
+                  </button>
+                  <span role="status">{copyNotice}</span>
+                </>
+              )}
             </div>
           )}
 
           {!abstained && citedSources.length > 0 && (
             <div>
               <div className="text-xs font-semibold text-green-700 dark:text-green-400 mb-1 inline-flex items-center gap-1">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Validated Agent Citations ({citedSources.length})
+                <CheckCircle2 className="w-3.5 h-3.5" /> Validated Agent Citations (
+                {citedSources.length})
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {citedSources.map((src) => (
@@ -752,7 +899,9 @@ export const AgentWorkflowPanel: React.FC = () => {
                       >
                         {f.category}
                       </span>
-                      <span className="text-[10px] font-mono text-surface-500">[{f.agent_name}]</span>
+                      <span className="text-[10px] font-mono text-surface-500">
+                        [{f.agent_name}]
+                      </span>
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                           f.evidence_verified
@@ -773,6 +922,31 @@ export const AgentWorkflowPanel: React.FC = () => {
                       )}
                     </div>
                     <div className="text-surface-800 dark:text-surface-200">{f.summary}</div>
+                    <p>Severity: not provided by this API.</p>
+                    {f.cited_sources.map((citation, i) => (
+                      <p key={i} className="finding-citation">
+                        {citation}
+                        {sources
+                          .filter(
+                            (s) => citation === `[${s.file_path}:${s.start_line}-${s.end_line}]`,
+                          )
+                          .map(
+                            (s) =>
+                              onSource && (
+                                <button
+                                  key={s.rank}
+                                  className="agent-open-source"
+                                  onClick={() => onSource(selectedRepoId, s)}
+                                >
+                                  Open cited source
+                                </button>
+                              ),
+                          )}
+                      </p>
+                    ))}
+                    {f.rejected_citations.length > 0 && (
+                      <p>Rejected citations: {f.rejected_citations.join(', ')}</p>
+                    )}
                     {f.uncertainty_note && (
                       <div className="text-[11px] text-amber-700 mt-0.5">{f.uncertainty_note}</div>
                     )}
@@ -837,6 +1011,15 @@ export const AgentWorkflowPanel: React.FC = () => {
                           </span>
                         </span>
                       </button>
+                      {onSource && (
+                        <button
+                          className="agent-open-source"
+                          type="button"
+                          onClick={() => onSource(selectedRepoId, src)}
+                        >
+                          Open {src.file_path}:{src.start_line}–{src.end_line} in Code Explorer
+                        </button>
+                      )}
                       {isOpen && src.snippet && (
                         <pre className="mt-2 overflow-x-auto rounded bg-surface-950 p-2 text-[11px] text-surface-100">
                           {src.snippet}
@@ -858,7 +1041,9 @@ export const AgentWorkflowPanel: React.FC = () => {
             <History className="w-3.5 h-3.5" /> Agent Execution History
           </div>
           {runsLoading && <span className="text-xs text-surface-400">Loading history...</span>}
-          {runDetailLoading && <span className="text-xs text-surface-400">Loading run details...</span>}
+          {runDetailLoading && (
+            <span className="text-xs text-surface-400">Loading run details...</span>
+          )}
         </div>
 
         {historyError && <div className="text-xs text-red-600 mb-2">{historyError}</div>}

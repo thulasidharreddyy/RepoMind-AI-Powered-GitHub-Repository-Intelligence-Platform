@@ -33,6 +33,12 @@ class Conversation(Base):
     )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     repository_id = Column(
         Uuid(as_uuid=True),
         ForeignKey("repositories.id", ondelete="CASCADE"),
@@ -51,6 +57,7 @@ class Conversation(Base):
         nullable=False,
     )
 
+    user = relationship("User", back_populates="conversations", lazy="noload")
     repository = relationship("Repository", back_populates="conversations")
     messages = relationship(
         "Message",

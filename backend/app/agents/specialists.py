@@ -15,6 +15,7 @@ support at most 1 bounded follow-up tool fetch inside `AGENT_MAX_STEPS`.
 
 from dataclasses import dataclass, field
 import re
+from string import Formatter
 import textwrap
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -161,10 +162,10 @@ def _strip_code_comments(code: str) -> str:
 
 
 def _strip_block_comments_outside_strings(code: str) -> str:
-    """Strip C-style `/* ... */` block comments outside quoted strings before Python parsing."""
+    """Remove C-style block comments without changing the source line numbers."""
     return re.sub(
         r'("""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|(/\*[\s\S]*?\*/)',
-        lambda m: m.group(1) if m.group(1) is not None else "",
+        lambda m: m.group(1) if m.group(1) is not None else "\n" * m.group().count("\n"),
         code,
     )
 
@@ -221,6 +222,7 @@ def _is_redacted_or_placeholder(val: str) -> bool:
 
 @dataclass
 class _AstCall:
+    node: ts.Node
     callee: str
     callee_lower: str
     pos_args: List[ts.Node]
@@ -248,12 +250,13 @@ class _ScopeFacts:
     name: str
     name_lower: str
     src_bytes: bytes
+    start_line: int
     calls: List[_AstCall] = field(default_factory=list)
     assignments: List[_AstAssign] = field(default_factory=list)
+    uncertain_writes: Dict[str, List[int]] = field(default_factory=dict)
     subscript_assignments: List[Tuple[str, str, ts.Node, str, int]] = field(default_factory=list)
     except_clauses: List[Tuple[bool, bool]] = field(default_factory=list)  # (is_swallowed, has_handler)
-    ssrf_guard_stmts: List[int] = field(default_factory=list)
-    redirect_guard_stmts: List[int] = field(default_factory=list)
+    parameters: Set[str] = field(default_factory=set)
     path_guard_stmts: List[int] = field(default_factory=list)
     exec_tokens_lower: Set[str] = field(default_factory=set)
     exec_text: str = ""
@@ -414,7 +417,7 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
     import statements, class inheritance/annotations, and parameter defaults from executable facts.
     """
     raw_code = chunk.snippet or chunk.document or ""
-    code_clean = textwrap.dedent(raw_code).strip("\r\n")
+    code_clean = textwrap.dedent(raw_code)
     dialect = _detect_chunk_dialect(chunk)
 
     if dialect == "python":
@@ -438,7 +441,9 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
             tree = js_tree
 
     scopes: List[_ScopeFacts] = []
-    module_scope = _ScopeFacts(name="__module__", name_lower="__module__", src_bytes=src_bytes)
+    module_scope = _ScopeFacts(
+        name="__module__", name_lower="__module__", src_bytes=src_bytes, start_line=chunk.start_line,
+    )
     stmt_counter = 0
     exec_fragments_by_scope: Dict[int, List[str]] = {id(module_scope): []}
 
@@ -451,20 +456,22 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
         tl = text.lower()
         for tok in _IDENT_TOKEN_RE.findall(tl):
             scope.exec_tokens_lower.add(tok)
-        if any(
-            g in tl
-            for g in (".is_private", ".is_loopback", ".is_link_local", ".is_reserved", "ipaddress", "_validate_public", "is_public_ip")
-        ):
-            scope.ssrf_guard_stmts.append(s_idx)
-        if any(
-            g in tl
-            for g in ("is_safe_url", "allowed_hosts", "allowed_redirect", "not netloc", "not parsed.netloc")
-        ) or ("startswith" in tl and ("'/'" in tl or '"/"' in tl)):
-            scope.redirect_guard_stmts.append(s_idx)
+        # Network and redirect guards need a control-flow edge to a particular
+        # argument. Text here also includes nested statements and literals.
         if any(g in tl for g in ("is_relative_to", "o_nofollow", "lstat", "st_reparse_tag", "commonpath")):
             scope.path_guard_stmts.append(s_idx)
         if any(g in tl for g in (".get(", "scalar_one_or_none", "optional", "none")):
             scope.has_nullable_lookup = True
+
+    def record_uncertain_write(scope: _ScopeFacts, target: Optional[ts.Node], offset: int) -> None:
+        if target is None:
+            return
+        if target.type == "identifier":
+            name = _node_text(target, src_bytes)
+            scope.uncertain_writes.setdefault(name, []).append(offset)
+        elif target.type in ("pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern"):
+            for child in target.named_children:
+                record_uncertain_write(scope, child, offset)
 
     def visit(
         node: ts.Node,
@@ -496,10 +503,14 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
         if nt in ("type", "parameters", "formal_parameters"):
             in_sig_child = True
             for ch in node.named_children:
-                if nt in ("parameters", "formal_parameters") and ch.type in ("identifier", "typed_parameter", "default_parameter", "typed_default_parameter"):
+                if nt in ("parameters", "formal_parameters") and ch.type in (
+                    "identifier", "typed_parameter", "default_parameter", "typed_default_parameter", "required_parameter",
+                ):
                     pname_n = ch if ch.type == "identifier" else (ch.child_by_field_name("name") or (ch.named_children[0] if ch.named_children else None))
                     if pname_n is not None and pname_n.type == "identifier":
-                        declared_symbols.add(_node_text(pname_n, src_bytes).strip())
+                        name = _node_text(pname_n, src_bytes).strip()
+                        declared_symbols.add(name)
+                        cur_scope.parameters.add(name)
                 visit(ch, cur_scope, in_with=in_with, has_finally_close=has_finally_close, in_signature=in_sig_child)
             return
 
@@ -508,7 +519,9 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
             fn_name = _node_text(fn_name_n, src_bytes).strip() if fn_name_n is not None else "anonymous"
             if fn_name:
                 declared_symbols.add(fn_name)
-            fn_scope = _ScopeFacts(name=fn_name, name_lower=fn_name.lower(), src_bytes=src_bytes)
+            fn_scope = _ScopeFacts(
+                name=fn_name, name_lower=fn_name.lower(), src_bytes=src_bytes, start_line=chunk.start_line,
+            )
             scopes.append(fn_scope)
             exec_fragments_by_scope[id(fn_scope)] = []
             # Still collect parameter names without collecting defaults as secret assignments
@@ -578,6 +591,7 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
             cl = callee.lower()
             cur_scope.calls.append(
                 _AstCall(
+                    node=node,
                     callee=callee,
                     callee_lower=cl,
                     pos_args=pos_args,
@@ -599,7 +613,31 @@ def _extract_chunk_ast_facts(chunk: RetrievedChunk) -> Tuple[List[_ScopeFacts], 
                 visit(ch, cur_scope, in_with=in_with, has_finally_close=has_finally_close)
             return
 
-        if nt in ("assignment", "assignment_expression", "variable_declarator"):
+        if nt == "for_statement":
+            iterable = node.child_by_field_name("right")
+            if iterable is not None:
+                # Iteration may bind the target before the body, or leave it
+                # untouched. Neither path proves the original parameter reaches a later read.
+                record_uncertain_write(
+                    cur_scope, node.child_by_field_name("left"), iterable.end_byte
+                )
+
+        if nt == "augmented_assignment":
+            record_uncertain_write(cur_scope, node.child_by_field_name("left"), node.end_byte)
+
+        if nt == "named_expression":
+            statement = node.parent
+            while statement is not None and statement.type == "parenthesized_expression":
+                statement = statement.parent
+            if statement is None or statement.type != "expression_statement":
+                # A nested write can be skipped (for example by short-circuiting).
+                # Keep its shadowing effect without claiming a definite reaching value.
+                record_uncertain_write(cur_scope, node.child_by_field_name("name"), node.end_byte)
+                for child in node.named_children:
+                    visit(child, cur_scope, in_with=in_with, has_finally_close=has_finally_close)
+                return
+
+        if nt in ("assignment", "assignment_expression", "variable_declarator", "named_expression"):
             s_idx = _next_stmt()
             left_n = node.child_by_field_name("left") or node.child_by_field_name("name") or (node.named_children[0] if node.named_children else None)
             right_n = node.child_by_field_name("right") or node.child_by_field_name("value") or (node.named_children[-1] if len(node.named_children) >= 2 else None)
@@ -725,6 +763,249 @@ def _scope_has_sql_injection(sc: _ScopeFacts) -> Tuple[str, Optional[str]]:
     return "none", None
 
 
+def _bound_value(sc: _ScopeFacts, node: Optional[ts.Node]) -> Optional[ts.Node]:
+    """Resolve reaching aliases at each read, stopping at uncertain writes."""
+    for _ in range(16):
+        if node is None:
+            return None
+        if node.type == "parenthesized_expression" and node.named_child_count == 1:
+            node = node.named_children[0]
+            continue
+        if node.type == "named_expression":
+            # When the expression itself is the operand, its value is the RHS.
+            node = node.child_by_field_name("value")
+            continue
+        if node.type != "identifier":
+            return node
+        name = _node_text(node, sc.src_bytes)
+        last_uncertain = max(
+            (offset for offset in sc.uncertain_writes.get(name, ()) if offset <= node.start_byte),
+            default=-1,
+        )
+        rhs = None
+        for assignment in reversed(sc.assignments):
+            value = assignment.rhs_node
+            if not last_uncertain <= value.end_byte <= node.start_byte:
+                continue
+            if assignment.target == name:
+                rhs = value
+                break
+            # A destructuring write also shadows a parameter. Follow a simple
+            # literal unpack positionally and decline uncertain unpacking.
+            target = value.parent.child_by_field_name("left")
+            if target is None or target.type not in ("pattern_list", "tuple_pattern", "list_pattern"):
+                continue
+            if name not in _IDENT_TOKEN_RE.findall(assignment.target):
+                continue
+            targets = target.named_children
+            values = value.named_children
+            if (value.type not in ("expression_list", "tuple", "list")
+                    or len(targets) != len(values)
+                    or any(t.type != "identifier" for t in targets)
+                    or any(v.type == "list_splat" for v in values)):
+                return None
+            rhs = next(v for t, v in reversed(list(zip(targets, values)))
+                       if _node_text(t, sc.src_bytes) == name)
+            break
+        if rhs is None:
+            return None if last_uncertain >= 0 else node
+        # A write inside a sibling branch is not a definite assignment here.
+        block = rhs.parent
+        while block and block.type not in ("block", "statement_block", "module", "program"):
+            block = block.parent
+        if block is None or block.end_byte < node.end_byte:
+            return None
+        node = rhs
+    return None
+
+
+def _has_input(sc: _ScopeFacts, node: Optional[ts.Node], kind: str, depth: int = 0) -> bool:
+    """Require a source in the actual operand. A caller argument alone does not
+    establish that the caller of an HTTP client accepts external requests."""
+    if depth > 12:
+        return False
+    value = _bound_value(sc, node)
+    if value is None:
+        return False
+    if value.type == "identifier":
+        return kind != "ssrf" and _node_text(value, sc.src_bytes) in sc.parameters
+
+    def flows(child: ts.Node) -> bool:
+        return _has_input(sc, child, kind, depth + 1)
+
+    if value.type in _CALL_NODE_TYPES:
+        callee = _call_callee_name(value, sc.src_bytes)
+        if callee == "input":
+            return True
+        if callee.endswith(".get"):
+            container = callee[:-4]
+        elif kind == "shell" and callee.endswith(".format"):
+            fn = value.child_by_field_name("function")
+            template = _bound_value(sc, fn.child_by_field_name("object") if fn else None)
+            if template is None or template.type not in _STRING_NODE_TYPES:
+                return False
+            _, text, dynamic = _extract_string_literal_value(template, sc.src_bytes)
+            if dynamic:
+                return False
+            # Parse only. Never execute the template or treat unused arguments
+            # and escaped braces as interpolated command input.
+            args, kwargs = _extract_call_args(value, sc.src_bytes)
+            try:
+                fields = [key for _, key, _, _ in Formatter().parse(text) if key is not None]
+            except ValueError:
+                return False
+            if all(key == "" for key in fields):
+                return len(fields) <= len(args) and any(map(flows, args[:len(fields)]))
+            operands = {str(i): arg for i, arg in enumerate(args)}
+            operands.update({name: pair[0] for name, pair in kwargs.items()})
+            return all(key in operands for key in fields) and any(flows(operands[key]) for key in fields)
+        else:
+            return False
+    elif value.type in ("subscript", "subscript_expression", "member_expression", "attribute"):
+        base = value.child_by_field_name("value") or value.child_by_field_name("object")
+        if base is None:
+            return False
+        container = _node_text(base, sc.src_bytes)
+    elif value.type in ("binary_operator", "binary_expression"):
+        op = value.child_by_field_name("operator")
+        if op is None or _node_text(op, sc.src_bytes) not in ("+", "%"):
+            return False
+        # Input appended to a fixed path/authority does not control the destination.
+        return flows(value.named_children[0]) or (kind == "shell" and flows(value.named_children[-1]))
+    elif value.type in _STRING_NODE_TYPES:
+        for child in value.named_children:
+            if child.type in ("interpolation", "template_substitution") and child.named_children:
+                if flows(child.named_children[0]):
+                    return True
+            if kind != "shell" and child.type != "string_start":
+                break
+        return False
+    else:
+        return False
+    root, _, field = container.partition(".")
+    return root in ("req", "request") and field in (
+        "args", "query", "query_params", "params", "GET", "POST", "form", "json", "body", "headers",
+    )
+
+
+def _checks_value(sc: _ScopeFacts, condition: Optional[ts.Node], accepted: bool, value: ts.Node, kind: str) -> bool:
+    """Does entering the indicated branch require passing a check on this value?"""
+    if condition is None or condition.has_error:
+        return False
+
+    def matches(operand: Optional[ts.Node]) -> bool:
+        for _ in range(8):
+            operand = _bound_value(sc, operand)
+            if operand is None:
+                return False
+            if operand == value or (operand.type == value.type == "identifier"
+                                    and _node_text(operand, sc.src_bytes) == _node_text(value, sc.src_bytes)):
+                return True
+            if kind == "shell":
+                return False
+            if operand.type == "attribute" and _node_text(operand.named_children[-1], sc.src_bytes) in ("hostname", "netloc"):
+                operand = operand.child_by_field_name("object")
+            elif operand.type in _CALL_NODE_TYPES and _call_callee_name(operand, sc.src_bytes).split(".")[-1] in (
+                "ip_address", "urlparse", "urlsplit", "gethostbyname",
+            ):
+                args, _ = _extract_call_args(operand, sc.src_bytes)
+                operand = args[0] if args else None
+            else:
+                return False
+        return False
+
+    children = condition.named_children
+    if condition.type in ("parenthesized_expression", "not_operator") and len(children) == 1:
+        return _checks_value(sc, children[0], accepted != (condition.type == "not_operator"), value, kind)
+    if condition.type == "boolean_operator":
+        # For A or B to be false, both must be false. Conversely, for A and B
+        # to be false, either can fail, so both alternatives must check the input.
+        requires_both = any(c.type == ("and" if accepted else "or") for c in condition.children)
+        if requires_both and kind == "redirect":
+            # A leading slash by itself still permits a network-path reference.
+            prefixes = set()
+            for child in children:
+                positive = accepted
+                if child.type == "not_operator":
+                    child = child.child_by_field_name("argument")
+                    positive = not positive
+                if child is None or child.type != "call":
+                    continue
+                fn = child.child_by_field_name("function")
+                args, _ = _extract_call_args(child, sc.src_bytes)
+                if (fn and _call_callee_name(child, sc.src_bytes).endswith(".startswith")
+                        and len(args) == 1 and matches(fn.child_by_field_name("object"))):
+                    prefixes.add((positive, _extract_string_literal_value(args[0], sc.src_bytes)[1]))
+            if {(True, "/"), (False, "//")} <= prefixes:
+                return True
+        combine = any if requires_both else all
+        return combine(_checks_value(sc, c, accepted, value, kind) for c in children)
+    if condition.type == "attribute":
+        prop = _node_text(children[-1], sc.src_bytes)
+        if not accepted and ((kind in ("fetch", "ssrf") and prop in ("is_private", "is_loopback", "is_link_local", "is_reserved"))
+                             or (kind == "redirect" and prop == "netloc")):
+            return matches(children[0])
+    if accepted and condition.type in _CALL_NODE_TYPES:
+        predicate = _call_callee_name(condition, sc.src_bytes).split(".")[-1]
+        args, _ = _extract_call_args(condition, sc.src_bytes)
+        if ((kind == "redirect" and predicate in ("is_safe_url", "url_has_allowed_host_and_scheme"))
+                or (kind in ("fetch", "ssrf") and predicate == "is_public_ip")):
+            return bool(args and matches(args[0]))
+    if condition.type == "comparison_operator" and len(children) == 2:
+        left, right = children
+        if any(c.type == ("in" if accepted else "not in") for c in condition.children):
+            literals = right.type in ("set", "tuple", "list") and all(
+                item.type in _STRING_NODE_TYPES and not _extract_string_literal_value(item, sc.src_bytes)[2]
+                for item in right.named_children
+            )
+            allowed_hosts = kind != "shell" and _node_text(right, sc.src_bytes) in ("allowed_hosts", "allowed_redirects")
+            return (literals or allowed_hosts) and matches(left)
+    return False
+
+
+def _guarded(sc: _ScopeFacts, use: ts.Node, value: ts.Node, kind: str) -> bool:
+    """Walk only enclosing branches and preceding, rejecting sibling statements."""
+    child = use
+    while (parent := child.parent) is not None and parent.type not in _FUNC_NODE_TYPES:
+        if parent.type == "if_statement":
+            positive = child == parent.child_by_field_name("consequence")
+            if (positive or child.type == "else_clause") and _checks_value(
+                sc, parent.child_by_field_name("condition"), positive, value, kind
+            ):
+                return True
+        if parent.type in ("block", "statement_block", "module", "program"):
+            previous = child.prev_named_sibling
+            while previous is not None:
+                if previous.type == "if_statement":
+                    branch = previous.child_by_field_name("consequence")
+                    if branch and any(n.type in ("raise_statement", "return_statement", "throw_statement")
+                                      for n in branch.named_children):
+                        if _checks_value(sc, previous.child_by_field_name("condition"), False, value, kind):
+                            return True
+                previous = previous.prev_named_sibling
+        child = parent
+    return False
+
+
+def _check_sink_inputs(sc: _ScopeFacts, operands: List[ts.Node], kind: str) -> Tuple[str, Optional[str]]:
+    if not operands:
+        return "none", None
+    checked = False
+    for use in operands:
+        value = _bound_value(sc, use)
+        if value is None:
+            continue
+        if _guarded(sc, use, value, kind):
+            checked = True
+        elif _has_input(sc, value, kind):
+            return "confirmed", None
+    noun = "shell command" if kind == "shell" else "destination"
+    if checked:
+        return "safeguarded", f"The cited code checks the {noun} before use. An unchecked input path is not established."
+    source = "request input" if kind == "ssrf" else "external input"
+    return "unverified", f"The cited code does not establish a flow from {source} to the {noun}."
+
+
 def _scope_has_shell_or_code_exec(
     sc: _ScopeFacts, *, asks_yaml: bool, asks_pickle: bool, asks_eval: bool, asks_shell: bool
 ) -> Tuple[str, Optional[str]]:
@@ -764,16 +1045,23 @@ def _scope_has_shell_or_code_exec(
 
     if asks_shell:
         saw_safe_sub = False
+        commands = []
         for c in sc.calls:
-            if c.callee_lower in ("os.system", "os.popen", "asyncio.create_subprocess_shell", "create_subprocess_shell", "pty.spawn"):
-                return "confirmed", None
             if c.callee_lower.startswith("subprocess.") and c.callee_lower.split(".")[-1] in (
                 "run", "popen", "call", "check_output", "check_call",
             ):
                 shell_kw = c.kw_args.get("shell")
-                if shell_kw is not None and shell_kw[1] == "true":
-                    return "confirmed", None
-                saw_safe_sub = True
+                if not shell_kw or shell_kw[1] != "true":
+                    saw_safe_sub = True
+                    continue
+            elif c.callee_lower not in ("os.system", "os.popen", "asyncio.create_subprocess_shell", "create_subprocess_shell"):
+                continue
+            if c.pos_args:
+                commands.append(c.pos_args[0])
+            else:
+                commands.extend(c.kw_args[key][0] for key in ("args", "cmd", "command") if key in c.kw_args)
+        if commands:
+            return _check_sink_inputs(sc, commands, "shell")
         if saw_safe_sub:
             return "safeguarded", "Cited `subprocess` invocation executes without `shell=True` (default `shell=False`)."
         return "none", None
@@ -781,31 +1069,86 @@ def _scope_has_shell_or_code_exec(
     return "none", None
 
 
-def _scope_has_open_redirect(sc: _ScopeFacts) -> Tuple[str, Optional[str]]:
-    has_sink = False
-    for c in sc.calls:
-        tail = c.callee_lower.split(".")[-1]
-        if tail in ("redirectresponse", "httpresponseredirect", "send_redirect", "redirect"):
-            # Require at least 1 URL/location argument (not bare Redirect() import or unrelated method)
-            if c.pos_args or any(k in c.kw_args for k in ("url", "location")):
-                has_sink = True
-                break
-    if not has_sink:
-        for base_l, key_l, rhs_n, _rhs_t, _s_idx in sc.subscript_assignments:
-            if "header" in base_l and key_l == "location":
-                is_str, sval, has_i = _extract_string_literal_value(rhs_n, sc.src_bytes)
-                if not is_str or has_i or not sval.startswith("/"):
-                    has_sink = True
-                    break
-    if not has_sink:
-        return "none", None
-    if sc.redirect_guard_stmts:
-        return "safeguarded", "Cited redirect code applies host/path safety checks contradicting unvalidated redirect claim."
-    return "confirmed", None
+def _check_open_redirect(scopes: Sequence[_ScopeFacts], claim: str) -> Tuple[bool, Optional[str]]:
+    """Select one cited operation before following aliases or evaluating guards."""
+    redirect_calls = {"redirectresponse", "httpresponseredirect", "send_redirect", "redirect"}
+    candidates: List[Tuple[_ScopeFacts, ts.Node, str, ts.Node]] = []
+    for sc in scopes:
+        for base, key, rhs, _, _ in sc.subscript_assignments:
+            if "header" in base and key == "location":
+                candidates.append((sc, rhs.parent or rhs, "location", rhs))
+        for call in sc.calls:
+            tail = call.callee_lower.split(".")[-1]
+            if tail not in redirect_calls:
+                continue
+            destinations = call.pos_args[:1] or [
+                call.kw_args[key][0] for key in ("url", "location", "to") if key in call.kw_args
+            ]
+            candidates.extend((sc, call.node, call.callee_lower, use) for use in destinations)
+
+    if not candidates:
+        return False, "Open redirect claim lacks an executable HTTP redirect sink or Location header in cited code."
+
+    # Citations have already been removed. Only explicit source locations in
+    # the claim constrain the operation, including multiline calls.
+    locations = re.findall(
+        r"\b(?:lines?\s*#?\s*|L)(\d{1,9}\b(?:\s*(?:[-–,]|and|or)\s*L?\d{1,9}\b)*)", claim, re.I,
+    )
+    lines = {int(n) for location in locations for n in re.findall(r"\d+", location)}
+    # In e.g. RedirectResponse(url=target), only target names the operand.
+    claim = re.sub(r"\b(?:url|location|to)\s*=(?!=)", "", claim)
+    tokens = set(_IDENT_TOKEN_RE.findall(claim))
+    sinks = {t.lower() for t in tokens} & (redirect_calls - {"redirect"})
+    if re.search(r"\bredirect\(|\bvia\s+`?redirect\b", claim, re.I):
+        sinks.add("redirect")
+    if re.search(r"\blocation`?\s+header\b", claim, re.I):
+        sinks.add("location")
+    # Do not silently discard a conflicting operand just because the line
+    # or callee by itself would identify an otherwise vulnerable operation.
+    # A common word such as "url" in "an arbitrary url" is not a reference
+    # to the variable named url. Require code spelling or an explicit cue.
+    names = {_node_text(use, sc.src_bytes) for sc, _, _, use in candidates if use.type == "identifier"}
+    operands = {n for n in names & tokens if "_" in n or any(c.isupper() for c in n[1:])}
+    operands.update(names & set(re.findall(r"\b(\w+)\s+(?:parameter|variable|argument)\b", claim, re.I)))
+    explicit = set(_BACKTICK_SYMBOL_RE.findall(claim))
+    referenced_calls = {symbol.removesuffix("()").lower() for symbol in explicit}
+    sinks.update(symbol for symbol in referenced_calls if symbol.split(".")[-1] in redirect_calls)
+    operands.update(re.findall(r"""\bto\s+`?("[^"]*"|'[^']*')""", claim, re.I))
+    explicit.update(re.findall(
+        r"""\b(?:via|using|through)\s+`?(\w+\b|"[^"]*"|'[^']*')`?(?=\s*(?:[.,;]?$|(?:on|at|in)\b))""",
+        claim, re.I,
+    ))
+    non_operands = redirect_calls | sinks | {sc.name_lower for sc in scopes}
+    for name in explicit:
+        if name.rstrip("()").split(".")[-1].lower() not in non_operands:
+            operands.add(name)
+    for callee, arg in re.findall(r"\b([\w.]+)\(([^(),]+)[,)]", claim):
+        # An explicit call cannot provide evidence for a different sink.
+        sinks.add(callee.lower())
+        operands.add(arg.strip())
+
+    matches = []
+    for sc, operation, sink, use in candidates:
+        if sinks - {sink, sink.split(".")[-1]} or operands - {_node_text(use, sc.src_bytes)}:
+            continue
+        if lines:
+            # A truncated snippet cannot provide reliable absolute line offsets.
+            if b"[middle truncated]" in sc.src_bytes or b"[truncated for agent context safety]" in sc.src_bytes:
+                continue
+            first = sc.start_line + operation.start_point.row
+            last = sc.start_line + operation.end_point.row
+            if not all(first <= line <= last for line in lines):
+                continue
+        matches.append((sc, use))
+    if len(matches) != 1:
+        return False, "The claim does not uniquely identify a cited redirect operation and destination."
+    sc, use = matches[0]
+    status, reason = _check_sink_inputs(sc, [use], "redirect")
+    return status == "confirmed", reason
 
 
-def _scope_has_ssrf(sc: _ScopeFacts) -> Tuple[str, Optional[str]]:
-    fetch_stmt: Optional[int] = None
+def _scope_has_ssrf(sc: _ScopeFacts, *, require_request: bool = True) -> Tuple[str, Optional[str]]:
+    destinations = []
     for c in sc.calls:
         cl = c.callee_lower
         parts = cl.split(".")
@@ -815,14 +1158,12 @@ def _scope_has_ssrf(sc: _ScopeFacts) -> Tuple[str, Optional[str]]:
             and parts[0] in ("requests", "httpx", "aiohttp", "session", "client")
             and tail in ("get", "post", "put", "patch", "delete", "head", "options", "request", "ws_connect")
         ) or (len(parts) >= 2 and tail in ("urlopen", "fetch_remote")):
-            fetch_stmt = c.stmt_index
-            break
-    if fetch_stmt is None:
-        return "none", None
-    # Explicit private/loopback IP guard in the enclosing scope protects the outbound fetch!
-    if any(g_stmt <= fetch_stmt for g_stmt in sc.ssrf_guard_stmts) or sc.ssrf_guard_stmts:
-        return "safeguarded", "Cited fetch code validates private/loopback IP ranges contradicting unguarded SSRF claim."
-    return "confirmed", None
+            index = 1 if tail == "request" else 0
+            if len(c.pos_args) > index:
+                destinations.append(c.pos_args[index])
+            elif "url" in c.kw_args:
+                destinations.append(c.kw_args["url"][0])
+    return _check_sink_inputs(sc, destinations, "ssrf" if require_request else "fetch")
 
 
 def _scope_has_plain_http(sc: _ScopeFacts, *, is_confirmed_claim: bool) -> Tuple[str, Optional[str]]:
@@ -899,7 +1240,7 @@ def _scope_has_hardcoded_secret(sc: _ScopeFacts, *, asks_leak: bool) -> Tuple[st
 
 def _evaluate_risk_domains(
     *,
-    text_lower: str,
+    text: str,
     scopes: Sequence[_ScopeFacts],
     is_confirmed_claim: bool,
 ) -> Tuple[int, int, Optional[str]]:
@@ -910,6 +1251,7 @@ def _evaluate_risk_domains(
     within a SINGLE enclosing scope (never combining imports, docstrings, comments, or
     unrelated expressions across statements/functions).
     """
+    text_lower = text.lower()
     if _UNVERIFIED_DEFECT_TERMS_RE.search(text_lower):
         return 1, 0, "Claim asserts a vulnerability class that could not be corroborated in the cited code."
 
@@ -924,7 +1266,7 @@ def _evaluate_risk_domains(
             st, reason = checker(sc)
             if st == "confirmed":
                 return True, None
-            if st == "safeguarded" and saw_safeguard_reason is None:
+            if st in ("safeguarded", "unverified") and saw_safeguard_reason is None:
                 saw_safeguard_reason = reason
         return False, saw_safeguard_reason or missing_msg
 
@@ -998,24 +1340,23 @@ def _evaluate_risk_domains(
         text_lower,
     ):
         rules_triggered += 1
-        ok, fail_msg = _run_across_scopes(
-            _scope_has_open_redirect,
-            "Open redirect claim lacks an executable HTTP redirect sink or Location header in cited code.",
-        )
+        ok, fail_msg = _check_open_redirect(scopes, text)
         if not ok:
             return rules_triggered, rules_matched, fail_msg
         rules_matched += 1
 
     # (c3) SSRF / Unvalidated Outbound Fetch
-    if re.search(
+    # An unchecked caller-supplied fetch is observable locally. Claiming SSRF
+    # additionally needs evidence that an external request controls that input.
+    asks_ssrf = re.search(
         r"\b(?:ssrf|server[- ]side\s+request\s+forgery|private\s+ip|internal\s+network|"
-        r"metadata\s+(?:endpoint|service)|169\.254|unvalidated\s+(?:outbound\s+)?fetch|"
-        r"arbitrary\s+(?:url\s+)?fetch)\b",
+        r"metadata\s+(?:endpoint|service)|169\.254)\b",
         text_lower,
-    ):
+    )
+    if asks_ssrf or re.search(r"\b(?:unvalidated\s+(?:outbound\s+)?fetch|arbitrary\s+(?:url\s+)?fetch)\b", text_lower):
         rules_triggered += 1
         ok, fail_msg = _run_across_scopes(
-            _scope_has_ssrf,
+            lambda sc: _scope_has_ssrf(sc, require_request=bool(asks_ssrf)),
             "SSRF/outbound-fetch claim lacks an executable HTTP client or network fetch call in cited code.",
         )
         if not ok:
@@ -1291,7 +1632,6 @@ def _assess_claim_evidence_support(
     combined_code = f"{symbol_text}\n" + "\n".join(code_bodies)
     combined_lower = combined_code.lower()
     claim_no_citations = _FINDING_TAG_RE.sub("", re.sub(r"\[[^\]]+\]", " ", item_text)).strip()
-    claim_lower = claim_no_citations.lower()
 
     # 1. Explicit backticked symbols referenced by the claim MUST exist in the cited chunk(s).
     _IGNORED_BACKTICK = {
@@ -1364,7 +1704,7 @@ def _assess_claim_evidence_support(
         for clause in raw_clauses:
             clause_lower = clause.lower()
             c_trig, c_match, c_reason = _evaluate_risk_domains(
-                text_lower=clause_lower,
+                text=clause,
                 scopes=eval_scopes,
                 is_confirmed_claim=is_confirmed_claim,
             )
@@ -1377,7 +1717,7 @@ def _assess_claim_evidence_support(
                 )
 
     domain_rules_triggered, domain_matched_positive, reason = _evaluate_risk_domains(
-        text_lower=claim_lower,
+        text=claim_no_citations,
         scopes=eval_scopes,
         is_confirmed_claim=is_confirmed_claim,
     )

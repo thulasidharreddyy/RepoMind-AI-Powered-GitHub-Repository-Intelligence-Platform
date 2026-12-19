@@ -9,9 +9,12 @@ import {
   Clock,
   ExternalLink,
   Code2,
+  GitFork,
   Lock,
 } from 'lucide-react'
 import Button from '@/components/ui/Button'
+import { current, type Identity } from '@/utils/useSession'
+import { authFetch } from '@/utils/authFetch'
 
 interface Repository {
   id: string
@@ -53,7 +56,19 @@ interface FileContent {
   content?: string
 }
 
-export const RepositoryManager: React.FC = () => {
+interface RepositoryManagerProps {
+  session: Identity
+  focusRepoId?: string | null
+  focusRequestNonce?: number
+  onInspectGraph?: (repoId: string) => void
+}
+
+export const RepositoryManager: React.FC<RepositoryManagerProps> = ({
+  session,
+  focusRepoId = null,
+  focusRequestNonce = 0,
+  onInspectGraph,
+}) => {
   const [repos, setRepos] = useState<Repository[]>([])
   const [connecting, setConnecting] = useState(false)
   const [repoUrl, setRepoUrl] = useState('')
@@ -71,18 +86,28 @@ export const RepositoryManager: React.FC = () => {
   const [activeFile, setActiveFile] = useState<FileContent | null>(null)
   const [fileLoading, setFileLoading] = useState(false)
 
+  // Polling and post-mutation refreshes belong to this mount and session.
+  const lifetime = React.useRef<AbortController | null>(null)
+  React.useLayoutEffect(() => {
+    const controller = new AbortController()
+    lifetime.current = controller
+    return () => controller.abort()
+  }, [])
+
   // Fetch repositories list
   const fetchRepositories = useCallback(async () => {
     try {
-      const resp = await fetch('/api/v1/repositories')
-      if (resp.ok) {
+      const signal = lifetime.current?.signal
+      if (!signal || signal.aborted || !current(session)) return
+      const resp = await authFetch('/api/v1/repositories', { signal })
+      if (resp.ok && !signal.aborted && current(session)) {
         const data = await resp.json()
-        setRepos(data)
+        if (!signal.aborted && current(session)) setRepos(data)
       }
-    } catch (err) {
-      console.error('Failed to fetch repositories', err)
+    } catch {
+      if (!lifetime.current?.signal.aborted && current(session)) setError('Failed to fetch repositories')
     }
-  }, [])
+  }, [session])
 
   useEffect(() => {
     fetchRepositories()
@@ -115,7 +140,7 @@ export const RepositoryManager: React.FC = () => {
     setSuccessMsg(null)
 
     try {
-      const resp = await fetch('/api/v1/repositories/connect', {
+      const resp = await authFetch('/api/v1/repositories/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -147,7 +172,7 @@ export const RepositoryManager: React.FC = () => {
     if (!confirm(`Are you sure you want to disconnect '${name}'?`)) return
 
     try {
-      const resp = await fetch(`/api/v1/repositories/${id}`, { method: 'DELETE' })
+      const resp = await authFetch(`/api/v1/repositories/${id}`, { method: 'DELETE' })
       if (resp.ok) {
         if (selectedRepo?.id === id) {
           setSelectedRepo(null)
@@ -162,13 +187,13 @@ export const RepositoryManager: React.FC = () => {
   }
 
   // Load repository tree
-  const handleViewTree = async (repo: Repository) => {
+  const handleViewTree = useCallback(async (repo: Repository) => {
     setSelectedRepo(repo)
     setActiveFile(null)
     setTreeLoading(true)
 
     try {
-      const resp = await fetch(`/api/v1/repositories/${repo.id}/tree`)
+      const resp = await authFetch(`/api/v1/repositories/${repo.id}/tree`)
       if (resp.ok) {
         const data = await resp.json()
         setTreeFiles(data.files || [])
@@ -178,7 +203,15 @@ export const RepositoryManager: React.FC = () => {
     } finally {
       setTreeLoading(false)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    if (!focusRepoId || focusRequestNonce <= 0) return
+    const target = repos.find((r) => r.id === focusRepoId)
+    if (target) {
+      handleViewTree(target)
+    }
+  }, [focusRepoId, focusRequestNonce, repos, handleViewTree])
 
   // Load file content (encode each path segment so #, ?, %, spaces, brackets work safely)
   const handleViewFile = async (filePath: string) => {
@@ -190,7 +223,7 @@ export const RepositoryManager: React.FC = () => {
         .split('/')
         .map((segment) => encodeURIComponent(segment))
         .join('/')
-      const resp = await fetch(`/api/v1/repositories/${selectedRepo.id}/files/${encodedPath}`)
+      const resp = await authFetch(`/api/v1/repositories/${selectedRepo.id}/files/${encodedPath}`)
       if (resp.ok) {
         const data = await resp.json()
         setActiveFile(data)
@@ -216,7 +249,7 @@ export const RepositoryManager: React.FC = () => {
   }
 
   return (
-    <div className="space-y-8">
+    <div id="repository-manager-panel" className="space-y-8">
       {/* Connect Form Card */}
       <div className="rounded-xl border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900 p-6 shadow-sm">
         <div className="flex items-center gap-3 mb-4">
@@ -231,12 +264,13 @@ export const RepositoryManager: React.FC = () => {
 
         <form onSubmit={handleConnect} className="space-y-4">
           <div>
-            <label className="block text-xs font-medium text-surface-700 dark:text-surface-300 mb-1">
+            <label htmlFor="repository-url" className="block text-xs font-medium text-surface-700 dark:text-surface-300 mb-1">
               Repository URL (HTTPS)
             </label>
             <div className="flex gap-3">
               <input
                 type="text"
+                id="repository-url"
                 placeholder="https://github.com/tiangolo/fastapi"
                 value={repoUrl}
                 onChange={(e) => setRepoUrl(e.target.value)}
@@ -345,6 +379,16 @@ export const RepositoryManager: React.FC = () => {
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {onInspectGraph && (
+                      <Button
+                        variant="outline"
+                        onClick={() => onInspectGraph(repo.id)}
+                        className="text-xs py-1 px-2.5"
+                      >
+                        <GitFork className="w-3.5 h-3.5 mr-1" />
+                        Inspect Graph
+                      </Button>
+                    )}
                     <Button
                       variant={selectedRepo?.id === repo.id ? 'primary' : 'outline'}
                       onClick={() => handleViewTree(repo)}

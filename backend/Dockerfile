@@ -52,6 +52,8 @@ USER repomind
 
 ENV BACKEND_HOST=0.0.0.0 \
     BACKEND_PORT=8000 \
+    EMBEDDING_CACHE_DIR=/var/cache/repomind/models \
+    HF_HOME=/var/cache/repomind/models/hf \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -60,6 +62,6 @@ EXPOSE 8000
 
 # Health check — Docker uses this to determine container health
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python -c "import httpx; httpx.get('http://localhost:8000/api/v1/health/ping').raise_for_status()"
+    CMD python -c "import os, httpx; port = os.environ.get('PORT') or os.environ.get('BACKEND_PORT', '8000'); httpx.get(f'http://127.0.0.1:{port}/api/v1/health/ping', timeout=5).raise_for_status()"
 
 ENTRYPOINT ["./docker-entrypoint.sh"]

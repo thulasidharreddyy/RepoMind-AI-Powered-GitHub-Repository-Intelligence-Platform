@@ -1,0 +1,498 @@
+.repository-page {
+  max-width: 1360px;
+  margin: auto;
+  padding: 36px clamp(20px, 4vw, 64px) 48px;
+}
+.page-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 24px;
+}
+.page-heading h1 {
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+}
+.repository-page h2 {
+  font-size: 21px;
+  font-weight: 750;
+  letter-spacing: -0.5px;
+}
+.repository-page > p,
+.repository-page p,
+.repo-details dt {
+  color: var(--muted);
+}
+.repository-page .repository-hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: 32px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  margin-bottom: 28px;
+  min-height: 224px;
+}
+.repository-hero small {
+  font: 11px var(--mono);
+  text-transform: uppercase;
+  color: var(--accent);
+  letter-spacing: 1px;
+}
+.repository-hero h2 {
+  font-size: clamp(22px, 2.6vw, 38px);
+  font-weight: 500;
+  letter-spacing: -1.2px;
+  margin: 20px 0 9px;
+  overflow-wrap: anywhere;
+  max-width: 85%;
+}
+.repository-hero h2 strong {
+  font-weight: 800;
+}
+.repository-hero p {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  max-width: 65%;
+  margin-bottom: 14px;
+  overflow-wrap: anywhere;
+}
+.repository-hero .action {
+  width: fit-content;
+  margin-top: 22px;
+}
+.rm .repository-hero .terrain {
+  height: 100%;
+  width: 64%;
+  opacity: 0.7;
+}
+.catalog-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 30px 0 14px;
+}
+.catalog-heading h2 {
+  margin-right: auto;
+}
+.catalog-heading h2 span {
+  font: 12px var(--mono);
+  color: var(--muted);
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.catalog-heading label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  border: 1px solid var(--line);
+  padding: 8px 12px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.catalog-heading input {
+  background: none;
+  min-width: 0;
+  width: 180px;
+  color: var(--ink);
+  font-size: 12px;
+}
+.repository-row {
+  display: grid;
+  grid-template-columns: 36px minmax(100px, 1.6fr) 1fr 1fr 1fr 20px;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.repository-row:hover {
+  background: var(--field);
+}
+.repository-row small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 4px;
+}
+.repository-row time,
+.repository-row > span:nth-child(3),
+.repo-state {
+  font: 12px var(--mono);
+  color: var(--muted);
+}
+.repo-icon {
+  border: 1px solid var(--line);
+  color: var(--accent);
+  padding: 7px;
+  border-radius: 7px;
+}
+.repo-icon svg {
+  width: 20px;
+  height: 20px;
+}
+.repository-row strong {
+  overflow-wrap: anywhere;
+}
+.repository-state {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 16px;
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+}
+.repository-state > svg {
+  width: 36px;
+  height: 36px;
+  color: var(--accent);
+}
+.repository-state button {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.repo-metrics {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  margin: 30px 0;
+  border-bottom: 1px solid var(--line);
+}
+.repo-metrics div {
+  padding: 10px 10px 24px 0;
+}
+.repo-metrics dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+.repo-metrics dd {
+  font: 500 27px var(--mono);
+  margin-top: 10px;
+}
+.repo-index {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 20px 0 30px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 28px;
+}
+.repo-index p {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.repo-controls,
+.disconnect [role='group'] {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.repository-page button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.repository-page [role='alert'] {
+  color: #b32723;
+  padding: 14px 0;
+}
+.dark .repository-page [role='alert'] {
+  color: #ffb3a7;
+}
+.repository-page [role='status']:not(.repository-state) {
+  color: var(--accent);
+  padding: 12px 0;
+}
+.repository-tools {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 16px 0 32px;
+}
+.repository-tools a {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 22px 16px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  height: 100%;
+}
+.repository-tools a > svg:first-child {
+  color: var(--signal);
+}
+.repository-tools a > svg:last-child {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.repo-details {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 20px;
+  margin: 22px 0 32px;
+}
+.repo-details dd {
+  font: 13px var(--mono);
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+}
+.disconnect {
+  border-top: 1px solid var(--line);
+  padding-top: 24px;
+}
+.disconnect p {
+  margin: 12px 0 18px;
+}
+.connect-page {
+  max-width: 800px;
+}
+.connect-page .eyebrow {
+  margin-top: 38px;
+}
+.connect-page > p {
+  max-width: 65ch;
+}
+.connect-page form {
+  margin-top: 32px;
+}
+.connect-page label {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  font-weight: 700;
+  margin: 22px 0 8px;
+}
+.connect-page label small {
+  font-weight: 400;
+  color: var(--muted);
+}
+.connect-page input {
+  display: block;
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 13px 16px;
+  border-radius: 7px;
+}
+.form-help {
+  font-size: 12px;
+  margin: 12px 0 22px;
+}
+.connect-page form .action {
+  margin-top: 22px;
+}
+.creator-signature {
+  display: flex;
+  gap: clamp(28px, 6vw, 90px);
+  justify-content: center;
+  align-items: center;
+  border-block: 1px solid var(--line);
+  margin-top: 64px;
+  padding: 38px 20px;
+  background:
+    radial-gradient(color-mix(in srgb, var(--accent) 20%, transparent) 0.7px, transparent 1px) 0
+      0/18px 18px,
+    var(--panel);
+}
+.creator-signature small {
+  font: 11px var(--mono);
+  color: var(--accent);
+  letter-spacing: 1.5px;
+}
+.creator-signature p {
+  font-size: 14px;
+  margin: 8px 0;
+  color: var(--muted);
+}
+.creator-signature small + p {
+  font: 12px var(--mono);
+  margin-top: 20px;
+}
+.creator-signature h2 {
+  font:
+    normal clamp(30px, 3vw, 44px) Georgia,
+    serif;
+  letter-spacing: -1.6px;
+}
+.creator-signature blockquote {
+  font:
+    italic 16px/1.5 Georgia,
+    serif;
+  color: var(--muted);
+  margin-top: 15px;
+  max-width: 48ch;
+}
+.creator-portrait {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 212px;
+  height: 212px;
+}
+.creator-portrait img {
+  width: 144px;
+  height: 144px;
+  object-fit: cover;
+  object-position: 50% 10%;
+  border-radius: 50%;
+  border: 2px solid #b5fa65;
+  outline: 1px solid var(--accent);
+  outline-offset: 5px;
+  box-shadow: 0 0 28px #9ad45b23;
+}
+.creator-orbit {
+  position: absolute;
+  inset: 7%;
+  border: 1px dashed color-mix(in srgb, var(--accent) 42%, transparent);
+  border-radius: 50%;
+  pointer-events: none;
+}
+.creator-orbit i {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  background: var(--accent);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.creator-orbit i + i {
+  left: 100%;
+}
+.orbit-1 {
+  inset: 0;
+  border-style: solid;
+  opacity: 0.4;
+}
+.global-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin: 0 var(--gutter);
+  padding: 24px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.global-footer button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.about-repomind {
+  width: min(720px, 94vw);
+  padding: 28px;
+  background: var(--canvas);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.about-repomind::backdrop {
+  background: #000b;
+}
+.close-about {
+  float: right;
+}
+.about-repomind > h2 {
+  font-size: 24px;
+  font-weight: 800;
+}
+.about-repomind > p {
+  margin: 18px 0;
+  color: var(--muted);
+}
+.about-repomind .creator-signature {
+  margin-top: 24px;
+  gap: 24px;
+}
+@media (max-width: 1100px) {
+  .repository-row {
+    grid-template-columns: 36px minmax(100px, 1.5fr) 1fr 1fr 20px;
+  }
+  .repository-row time {
+    display: none;
+  }
+  .repo-metrics {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+@media (max-width: 660px) {
+  .page-heading {
+    align-items: start;
+    flex-wrap: wrap;
+  }
+  .page-heading .action {
+    font-size: 12px;
+    padding: 10px;
+  }
+  .repository-page .repository-hero {
+    padding: 22px 18px 78px;
+  }
+  .repository-hero h2 {
+    max-width: 100%;
+  }
+  .repository-hero p {
+    max-width: 100%;
+  }
+  .rm .repository-hero .terrain {
+    height: 48%;
+    width: 85%;
+  }
+  .catalog-heading {
+    flex-wrap: wrap;
+  }
+  .catalog-heading label {
+    width: 100%;
+    order: 3;
+  }
+  .catalog-heading input {
+    width: 100%;
+  }
+  .repository-row {
+    gap: 8px;
+    grid-template-columns: 32px minmax(100px, 1.5fr) 1fr 16px;
+  }
+  .repository-row > span:nth-child(3) {
+    display: none;
+  }
+  .repo-index {
+    display: block;
+  }
+  .repo-controls {
+    margin-top: 20px;
+  }
+  .repo-metrics dd {
+    font-size: 23px;
+  }
+  .repository-tools {
+    grid-template-columns: 1fr;
+  }
+  .creator-signature {
+    flex-direction: column;
+    text-align: center;
+    padding: 24px 16px;
+    gap: 18px;
+  }
+  .creator-portrait {
+    width: 184px;
+    height: 184px;
+  }
+  .creator-portrait img {
+    width: 128px;
+    height: 128px;
+  }
+  .global-footer {
+    justify-content: center;
+  }
+  .creator-signature blockquote {
+    font-size: 15px;
+  }
+}

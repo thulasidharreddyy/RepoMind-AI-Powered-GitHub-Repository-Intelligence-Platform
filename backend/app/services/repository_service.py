@@ -38,6 +38,7 @@ from app.github.client import (
 from app.github.git_service import GitCloneError, GitService
 from app.models.agent_run import AgentRun
 from app.models.code_unit import CodeUnit
+from app.models.comparison import Comparison
 from app.models.repository import Repository, RepositoryFile
 from app.security.encryption import decrypt_token, encrypt_token, mask_token
 from app.security.url_validator import (
@@ -63,10 +64,15 @@ IN_PROGRESS_STATUSES = BUSY_REPOSITORY_STATUSES
 
 
 def _sanitize_error_message(error: Any, raw_token: Optional[str] = None) -> str:
-    """Ensure credentials are stripped before persisting or logging error details."""
+    """Ensure credentials and Bearer/GitHub tokens are stripped before persisting or logging error details."""
+    import re
+
     msg = str(error) if error is not None else "Unknown error"
     if raw_token:
         msg = msg.replace(raw_token, "******")
+    msg = re.sub(r"https://[^/\s:@]+:[^/\s@]+@", "https://***:***@", msg)
+    msg = re.sub(r"(?i)bearer\s+[A-Za-z0-9._\-]+", "Bearer ******", msg)
+    msg = re.sub(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+", "******", msg)
     return msg[:1000]
 
 
@@ -154,6 +160,35 @@ async def ingest_repository_task(
         logger.warning("ingestion_task_skipped_lock_busy", repo_id=str(repo_id), repo=f"{owner}/{repo_name}")
 
 
+async def _cleanup_failed_git_fallback_state(
+    session: AsyncSession,
+    repo_id: UUID,
+    status_message: str,
+    default_branch: Optional[str] = None,
+) -> None:
+    """
+    Roll back uncommitted transaction state after a Git fallback failure, remove partial
+    RepositoryFile records for `repo_id` only (preserving other repositories), reset
+    ingestion counters and commit metadata, and record the error status.
+    """
+    await session.rollback()
+    await session.execute(
+        delete(RepositoryFile).where(RepositoryFile.repository_id == repo_id)
+    )
+    result = await session.execute(select(Repository).where(Repository.id == repo_id))
+    repo = result.scalar_one_or_none()
+    if repo and repo.status not in DELETING_REPOSITORY_STATUSES:
+        repo.total_files = 0
+        repo.processed_files = 0
+        repo.last_commit_sha = None
+        repo.last_commit_message = None
+        if default_branch is not None:
+            repo.default_branch = default_branch
+        repo.status = "error"
+        repo.status_message = status_message
+    await session.commit()
+
+
 async def _run_ingestion_job(
     repo_id: UUID,
     owner: str,
@@ -163,6 +198,8 @@ async def _run_ingestion_job(
     raw_token: Optional[str] = None,
 ) -> None:
     """Execute ingestion, batched DB persistence, and Phase 3 Tree-sitter parsing."""
+    initial_default_branch: Optional[str] = None
+    git_fallback_started = False
     async with AsyncSessionLocal() as session:
         try:
             result = await session.execute(select(Repository).where(Repository.id == repo_id))
@@ -175,6 +212,7 @@ async def _run_ingestion_job(
                 )
                 return
 
+            initial_default_branch = repo.default_branch
             repo.status = "fetching_tree"
             repo.status_message = "Retrieving repository commit and file tree..."
             repo.processed_files = 0
@@ -203,6 +241,7 @@ async def _run_ingestion_job(
             # Strategy 1: GitHub REST API (with blob content retrieval)
             rest_api_success = False
             fallback_eligible = False
+            git_fallback_started = False
 
             try:
                 async with GitHubClient(token=raw_token) as gh:
@@ -347,6 +386,7 @@ async def _run_ingestion_job(
                 if not fallback_eligible:
                     return
 
+                git_fallback_started = True
                 repo.status = "fetching_files"
                 repo.status_message = "Fetching repository via locked-down Git Smart Protocol fallback..."
                 await session.commit()
@@ -385,9 +425,26 @@ async def _run_ingestion_job(
                     logger.info("ingestion_via_git_smart_protocol_success", files=processed_count)
                 except GitCloneError as git_err:
                     clean_msg = _sanitize_error_message(git_err, raw_token)
-                    repo.status = "error"
-                    repo.status_message = clean_msg
-                    await session.commit()
+                    await _cleanup_failed_git_fallback_state(
+                        session,
+                        repo_id,
+                        clean_msg,
+                        default_branch=initial_default_branch,
+                    )
+                    return
+                except Exception as fallback_err:
+                    clean_msg = _sanitize_error_message(fallback_err, raw_token)
+                    logger.error(
+                        "git_fallback_unexpected_error",
+                        repo_id=str(repo_id),
+                        error=clean_msg,
+                    )
+                    await _cleanup_failed_git_fallback_state(
+                        session,
+                        repo_id,
+                        f"Ingestion error: {clean_msg}",
+                        default_branch=initial_default_branch,
+                    )
                     return
 
             # Delete files that no longer exist in the repository tree (cascades CodeUnits)
@@ -449,13 +506,21 @@ async def _run_ingestion_job(
         except Exception as e:
             clean_err = _sanitize_error_message(e, raw_token)
             logger.error("ingestion_unexpected_error", repo_id=str(repo_id), error=clean_err)
-            await session.rollback()
-            result = await session.execute(select(Repository).where(Repository.id == repo_id))
-            repo = result.scalar_one_or_none()
-            if repo:
-                repo.status = "error"
-                repo.status_message = f"Ingestion error: {clean_err}"
-                await session.commit()
+            if git_fallback_started:
+                await _cleanup_failed_git_fallback_state(
+                    session,
+                    repo_id,
+                    f"Ingestion error: {clean_err}",
+                    default_branch=initial_default_branch,
+                )
+            else:
+                await session.rollback()
+                result = await session.execute(select(Repository).where(Repository.id == repo_id))
+                repo = result.scalar_one_or_none()
+                if repo:
+                    repo.status = "error"
+                    repo.status_message = f"Ingestion error: {clean_err}"
+                    await session.commit()
 
 
 class RepositoryService:
@@ -469,6 +534,8 @@ class RepositoryService:
         token: Optional[str],
         background_tasks: BackgroundTasks,
         db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
     ) -> Repository:
         """
         Validate URL & token, query metadata, persist repository, and dispatch ingestion.
@@ -484,8 +551,18 @@ class RepositoryService:
 
         full_name = f"{owner}/{repo_name}"
 
-        # Fast-fail before GitHub API call if existing repository is busy or pending deletion
-        existing_result = await db.execute(select(Repository).where(Repository.full_name == full_name))
+        # Fast-fail before GitHub API call if the caller's existing repository is busy or pending deletion
+        if user_id is not None:
+            existing_stmt = select(Repository).where(
+                Repository.user_id == user_id,
+                Repository.full_name == full_name,
+            )
+        else:
+            existing_stmt = select(Repository).where(
+                Repository.user_id.is_(None),
+                Repository.full_name == full_name,
+            )
+        existing_result = await db.execute(existing_stmt)
         existing_repo = existing_result.scalar_one_or_none()
         if existing_repo and (
             existing_repo.status in IN_PROGRESS_STATUSES
@@ -557,6 +634,7 @@ class RepositoryService:
 
         def _build_new_repo() -> Repository:
             new_repo = Repository(
+                user_id=user_id,
                 owner=owner,
                 name=repo_name,
                 full_name=full_name,
@@ -631,15 +709,30 @@ class RepositoryService:
         return repo
 
     @staticmethod
-    async def list_repositories(db: AsyncSession) -> List[Repository]:
-        """List all connected repositories ordered by creation date."""
-        result = await db.execute(select(Repository).order_by(Repository.created_at.desc()))
+    async def list_repositories(
+        db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
+    ) -> List[Repository]:
+        """List connected repositories ordered by creation date, scoped to owner when provided."""
+        stmt = select(Repository)
+        if user_id is not None:
+            stmt = stmt.where(Repository.user_id == user_id)
+        result = await db.execute(stmt.order_by(Repository.created_at.desc()))
         return list(result.scalars().all())
 
     @staticmethod
-    async def get_repository_by_id(repo_id: UUID, db: AsyncSession) -> Repository:
-        """Get repository by ID or raise 404."""
-        result = await db.execute(select(Repository).where(Repository.id == repo_id))
+    async def get_repository_by_id(
+        repo_id: UUID,
+        db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
+    ) -> Repository:
+        """Get repository by ID (scoped to owner when provided) or raise 404."""
+        stmt = select(Repository).where(Repository.id == repo_id)
+        if user_id is not None:
+            stmt = stmt.where(Repository.user_id == user_id)
+        result = await db.execute(stmt)
         repo = result.scalar_one_or_none()
         if not repo:
             raise HTTPException(
@@ -649,9 +742,14 @@ class RepositoryService:
         return repo
 
     @staticmethod
-    async def get_repository_tree(repo_id: UUID, db: AsyncSession) -> List[RepositoryFile]:
+    async def get_repository_tree(
+        repo_id: UUID,
+        db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
+    ) -> List[RepositoryFile]:
         """Fetch the full file tree of a connected repository."""
-        await RepositoryService.get_repository_by_id(repo_id, db)
+        await RepositoryService.get_repository_by_id(repo_id, db, user_id=user_id)
         result = await db.execute(
             select(RepositoryFile)
             .where(RepositoryFile.repository_id == repo_id)
@@ -664,10 +762,23 @@ class RepositoryService:
         repo_id: UUID,
         file_path: str,
         db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
     ) -> RepositoryFile:
-        """Retrieve file details and content."""
-        await RepositoryService.get_repository_by_id(repo_id, db)
-        normalized_path = file_path.lstrip("/")
+        """Retrieve file details and content with strict repo-relative path validation."""
+        await RepositoryService.get_repository_by_id(repo_id, db, user_id=user_id)
+        normalized_path = (file_path or "").lstrip("/")
+        if (
+            not normalized_path
+            or len(normalized_path) > 1024
+            or "\\" in normalized_path
+            or any(ord(ch) < 32 for ch in normalized_path)
+            or any(part in ("", ".", "..") for part in normalized_path.split("/"))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid repository-relative file path.",
+            )
 
         result = await db.execute(
             select(RepositoryFile).where(
@@ -689,18 +800,20 @@ class RepositoryService:
         repo_id: UUID,
         db: AsyncSession,
         *,
+        user_id: Optional[UUID] = None,
         vector_store: Optional[ChromaVectorStore] = None,
     ) -> None:
         """
         Safely disconnect a repository using atomic lock acquisition and two-phase
         durable cleanup recovery:
           1. Acquire exclusive per-repository lock atomically (zero awaited gap).
-          2. Record durable deletion intent (`status='deleting'`, scrub PAT) and commit
+          2. Verify repository existence and ownership BEFORE busy/conflict checks.
+          3. Record durable deletion intent (`status='deleting'`, scrub PAT) and commit
              to PostgreSQL BEFORE attempting ChromaDB cleanup.
-          3. Delete ChromaDB vector collection idempotently. If ChromaDB fails,
+          4. Delete ChromaDB vector collection idempotently. If ChromaDB fails,
              preserve PostgreSQL record in `'delete_failed'` state and raise
              VectorStoreError so operators/startup recovery can safely retry.
-          4. Delete the PostgreSQL Repository row ONLY after ChromaDB cleanup succeeds.
+          5. Delete the PostgreSQL Repository row ONLY after ChromaDB cleanup succeeds.
         """
         v_store = vector_store or get_vector_store()
 
@@ -715,7 +828,7 @@ class RepositoryService:
                 select(Repository).where(Repository.id == repo_id).with_for_update()
             )
             repo = repo_res.scalar_one_or_none()
-            if not repo:
+            if not repo or (user_id is not None and repo.user_id != user_id):
                 await db.rollback()
                 raise RepositoryNotFoundError(f"Repository '{repo_id}' not found.")
 
@@ -737,6 +850,20 @@ class RepositoryService:
                 await db.rollback()
                 raise RepositoryBusyError(
                     "Cannot disconnect repository while an active agent run is executing."
+                )
+
+            active_comp_res = await db.execute(
+                select(Comparison.id)
+                .where(
+                    ((Comparison.repository_a_id == repo_id) | (Comparison.repository_b_id == repo_id)),
+                    Comparison.status == "running",
+                )
+                .limit(1)
+            )
+            if active_comp_res.scalar_one_or_none() is not None:
+                await db.rollback()
+                raise RepositoryBusyError(
+                    "Cannot disconnect repository while an active multi-repository comparison is executing."
                 )
 
             if repo.status in IN_PROGRESS_STATUSES or repo.embedding_status == "embedding":

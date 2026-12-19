@@ -3,7 +3,7 @@
 > Document: `docs/14_RAG_ENGINE.md`  
 > Phase: 5 / 5.1 – Retrieval-Augmented Generation (**CLOSED — ACCEPTED WITH DOCUMENTED LIMITATIONS**, Independent Audit Verdict: **READY WITH DOCUMENTED LIMITATIONS**, December 7, 2026)  
 > Date: 2026-12-07  
-> Scope Note: Phase 5.1 hardens persisted citation provenance (`0006_phase5_1_provenance`), source-header metadata sanitization, frontend repository-switch/sync/delete concurrency, tokenizer-aligned conservative prompt budgeting, `<developer>`/chat-token injection sanitization, code-level benchmark scoring, and no-evidence telemetry alignment. Phase 6 AI Agent System builds upon this foundation and has completed final blocker remediation (`0009_phase6_final_remediation` — `PHASE 6 FINAL BLOCKER REMEDIATION COMPLETE – PENDING INDEPENDENT RE-AUDIT`), while Phase 7+, user auth (Phase 9), and Redis/Celery remain unstarted/deferred.
+> Scope note: Phase 5.1 hardens persisted citation provenance (`0006_phase5_1_provenance`), source metadata, frontend request lifecycle and conservative prompt budgeting. Subsequent agent, comparison, visualization, auth and frontend milestones are recorded in [PROJECT_STATUS.md](../PROJECT_STATUS.md).
 
 ---
 

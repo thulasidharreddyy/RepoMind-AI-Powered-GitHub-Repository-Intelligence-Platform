@@ -270,6 +270,8 @@ class CodeIntelligenceService:
         repo: Repository,
         db: AsyncSession,
         force: bool = False,
+        *,
+        user_id: Optional[UUID] = None,
     ) -> Dict[str, Any]:
         """
         Safely coordinate manual /analyze execution against ongoing ingestion,
@@ -282,7 +284,7 @@ class CodeIntelligenceService:
             conflict_message="Repository ingestion, analysis, embedding sync, or deletion is already in progress.",
         ):
             current_repo = await db.get(Repository, repo_id)
-            if current_repo is None:
+            if current_repo is None or (user_id is not None and current_repo.user_id != user_id):
                 raise RepositoryNotFoundError(f"Repository '{repo_id}' not found.")
             if (
                 current_repo.status in BUSY_REPOSITORY_STATUSES

@@ -1,0 +1,67 @@
+name: Frontend Build & Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-checks:
+    name: Vitest, ESLint, TypeCheck & Vite Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies from lockfile
+        run: npm ci --no-audit --no-fund
+
+      - name: Run Vitest and Docker lifecycle unit tests
+        run: npm test
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        run: npx tsc -b --noEmit
+
+      - name: Run production Vite build
+        run: npm run build
+
+      - name: Summarize frontend verification
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "### Frontend Build & Test Checks" >> "$GITHUB_STEP_SUMMARY"
+            echo "- \`npm ci --no-audit --no-fund\`, \`npm test\`, \`npm run lint\`, \`npx tsc -b --noEmit\`, and \`npm run build\` executed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload built frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 7

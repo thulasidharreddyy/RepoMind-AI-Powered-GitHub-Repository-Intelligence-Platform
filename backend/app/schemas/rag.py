@@ -29,7 +29,19 @@ class RagRetrieveRequest(BaseModel):
         cleaned = (v or "").strip()
         if not cleaned:
             raise ValueError("Query cannot be empty or whitespace-only.")
+        if "\x00" in cleaned:
+            raise ValueError("Query contains invalid null characters.")
         return cleaned
+
+    @field_validator("language", "unit_type")
+    @classmethod
+    def normalize_optional_filter(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if "\x00" in cleaned:
+            raise ValueError("Filter value contains invalid null characters.")
+        return cleaned or None
 
 
 class RagAskRequest(RagRetrieveRequest):

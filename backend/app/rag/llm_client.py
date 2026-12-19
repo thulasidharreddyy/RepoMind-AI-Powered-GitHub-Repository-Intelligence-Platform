@@ -152,7 +152,9 @@ class OllamaLlmClient:
                 return await llm.ainvoke(list(messages))
 
         try:
-            ai_msg = await asyncio.wait_for(_guarded_invoke(), timeout=self.timeout)
+            # Apply the deadline to the owning task, including permit acquisition.
+            async with asyncio.timeout(self.timeout):
+                ai_msg = await _guarded_invoke()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -184,7 +186,8 @@ class OllamaLlmClient:
                     stream_iter = llm.astream(list(messages))
                     while True:
                         try:
-                            chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=self.timeout)
+                            async with asyncio.timeout(self.timeout):
+                                chunk = await anext(stream_iter)
                         except StopAsyncIteration:
                             break
 

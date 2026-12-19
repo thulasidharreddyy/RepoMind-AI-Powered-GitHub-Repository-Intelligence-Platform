@@ -1,0 +1,255 @@
+name: Backend Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Backend Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+
+      - name: Run backend unit suite
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          GITHUB_TOKEN_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          UNIT_DB_PW="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::add-mask::${SECRET_KEY}"
+          echo "::add-mask::${GITHUB_TOKEN_ENCRYPTION_KEY}"
+          echo "::add-mask::${UNIT_DB_PW}"
+          export ENVIRONMENT=testing
+          export SECRET_KEY
+          export GITHUB_TOKEN_ENCRYPTION_KEY
+          export DATABASE_URL="postgresql+asyncpg://unit_only:${UNIT_DB_PW}@db.invalid/repomind_unit"
+          export DATABASE_URL_SYNC="postgresql+psycopg2://unit_only:${UNIT_DB_PW}@db.invalid/repomind_unit"
+          mkdir -p test-results
+          pytest -v -p no:cacheprovider tests/unit --junitxml=test-results/backend-unit-junit.xml
+
+      - name: Summarize unit test results
+        if: always()
+        working-directory: backend
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          path = "test-results/backend-unit-junit.xml"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+          lines = ["### Backend Unit Test Results\n"]
+          if not os.path.exists(path):
+              lines.append("- JUnit report not generated.\n")
+          else:
+              root = ET.parse(path).getroot()
+              suite = root.find("testsuite") if root.tag == "testsuites" else root
+              if suite is not None:
+                  lines.append(
+                      f"- Tests: `{suite.attrib.get('tests', '?')}`, "
+                      f"Failures: `{suite.attrib.get('failures', '?')}`, "
+                      f"Errors: `{suite.attrib.get('errors', '?')}`, "
+                      f"Skipped: `{suite.attrib.get('skipped', '?')}`, "
+                      f"Time: `{suite.attrib.get('time', '?')}s`\n"
+                  )
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.writelines(lines)
+          PY
+
+      - name: Upload unit JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-junit
+          path: backend/test-results/backend-unit-junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  integration-tests:
+    name: Backend PostgreSQL 16 Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres-test:
+        image: postgres:16-alpine
+        env:
+          # Ephemeral CI container credential (isolated to runner, never used outside this job).
+          POSTGRES_USER: ci_pg_admin
+          POSTGRES_PASSWORD: ci_ephemeral_pg_admin_pw
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ci_pg_admin -d postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Cache embedding model artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ runner.os }}-hf-bge-small-${{ hashFiles('backend/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-hf-bge-small-
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+
+      - name: Provision isolated unprivileged test role and repomind_test database
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_DB_PW="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          APP_DUMMY_PW="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          GITHUB_TOKEN_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          echo "::add-mask::${TEST_DB_PW}"
+          echo "::add-mask::${APP_DUMMY_PW}"
+          echo "::add-mask::${SECRET_KEY}"
+          echo "::add-mask::${GITHUB_TOKEN_ENCRYPTION_KEY}"
+
+          export TEST_DB_PW
+          python - <<'PY'
+          import os
+          import psycopg2
+
+          pw = os.environ["TEST_DB_PW"]
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5432,
+              dbname="postgres",
+              user="ci_pg_admin",
+              password="ci_ephemeral_pg_admin_pw",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute(
+                  "CREATE ROLE repomind_test_role WITH LOGIN PASSWORD %s "
+                  "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;",
+                  (pw,),
+              )
+              cur.execute("CREATE DATABASE repomind_test OWNER repomind_test_role ENCODING 'UTF8';")
+          conn.close()
+
+          db_conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5432,
+              dbname="repomind_test",
+              user="ci_pg_admin",
+              password="ci_ephemeral_pg_admin_pw",
+          )
+          db_conn.autocommit = True
+          with db_conn.cursor() as cur:
+              cur.execute('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";')
+              cur.execute('CREATE EXTENSION IF NOT EXISTS "pg_trgm";')
+              cur.execute("ALTER SCHEMA public OWNER TO repomind_test_role;")
+              cur.execute("GRANT ALL PRIVILEGES ON DATABASE repomind_test TO repomind_test_role;")
+          db_conn.close()
+          PY
+
+          {
+            echo "ENVIRONMENT=testing"
+            echo "SECRET_KEY=${SECRET_KEY}"
+            echo "GITHUB_TOKEN_ENCRYPTION_KEY=${GITHUB_TOKEN_ENCRYPTION_KEY}"
+            echo "DATABASE_URL=postgresql+asyncpg://repomind:${APP_DUMMY_PW}@127.0.0.1:5432/repomind"
+            echo "DATABASE_URL_SYNC=postgresql+psycopg2://repomind:${APP_DUMMY_PW}@127.0.0.1:5432/repomind"
+            echo "TEST_DATABASE_URL=postgresql+asyncpg://repomind_test_role:${TEST_DB_PW}@127.0.0.1:5432/repomind_test"
+            echo "ALEMBIC_DATABASE_URL=postgresql+psycopg2://repomind_test_role:${TEST_DB_PW}@127.0.0.1:5432/repomind_test"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify Alembic migrations on isolated repomind_test
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          alembic current
+          alembic check
+
+      - name: Run sequential PostgreSQL integration suite
+        working-directory: backend
+        run: |
+          mkdir -p test-results
+          pytest -v -p no:cacheprovider tests/integration --junitxml=test-results/backend-integration-junit.xml
+
+      - name: Summarize integration test results
+        if: always()
+        working-directory: backend
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          path = "test-results/backend-integration-junit.xml"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+          lines = ["### Backend Integration Test Results (Isolated PostgreSQL 16)\n"]
+          if not os.path.exists(path):
+              lines.append("- JUnit report not generated.\n")
+          else:
+              root = ET.parse(path).getroot()
+              suite = root.find("testsuite") if root.tag == "testsuites" else root
+              if suite is not None:
+                  lines.append(
+                      f"- Tests: `{suite.attrib.get('tests', '?')}`, "
+                      f"Failures: `{suite.attrib.get('failures', '?')}`, "
+                      f"Errors: `{suite.attrib.get('errors', '?')}`, "
+                      f"Skipped: `{suite.attrib.get('skipped', '?')}`, "
+                      f"Time: `{suite.attrib.get('time', '?')}s`\n"
+                  )
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.writelines(lines)
+          PY
+
+      - name: Upload integration JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-integration-junit
+          path: backend/test-results/backend-integration-junit.xml
+          if-no-files-found: ignore
+          retention-days: 14

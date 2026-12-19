@@ -1,0 +1,117 @@
+.visualization-page {
+  padding: 30px clamp(16px, 4vw, 56px);
+  max-width: 1580px;
+  margin: auto;
+}
+.visualization-page h1 {
+  margin-bottom: 24px;
+}
+.visualization-page > nav {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 20px 0;
+}
+.visualization-page > nav a {
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-weight: 700;
+}
+.visualization-page > nav a.active {
+  background: var(--field);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.visualization-intro {
+  color: var(--muted);
+  margin: 16px 0 28px;
+  font-size: 13px;
+  max-width: 70ch;
+}
+.graph-workbench {
+  min-width: 0;
+}
+.graph-workbench .text-surface-400,
+.graph-workbench .text-surface-500 {
+  color: var(--muted);
+}
+.graph-workbench .react-flow {
+  --xy-background-color: var(--canvas);
+  --xy-controls-button-background-color: var(--panel);
+  --xy-controls-button-color: var(--ink);
+  --xy-controls-button-border-color: var(--line);
+  --xy-controls-button-background-color-hover: var(--field);
+  --xy-minimap-background-color: var(--panel);
+  --xy-minimap-mask-background-color: #7772;
+}
+.graph-workbench .react-flow__node {
+  overflow-wrap: anywhere;
+}
+.graph-workbench .react-flow__node.selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.graph-workbench .react-flow__node:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+.graph-workbench .react-flow__edge-text {
+  fill: var(--ink);
+}
+.graph-workbench .react-flow__edge-textbg {
+  fill: var(--panel);
+}
+.graph-workbench [data-testid='node-details-panel'] {
+  scrollbar-gutter: stable;
+}
+.graph-source-link {
+  display: block;
+  padding: 8px 10px;
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--accent);
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.graph-workbench input {
+  min-width: 0;
+}
+.graph-workbench [data-testid='mermaid-svg-container'] {
+  background: #fff;
+  color: #111;
+  max-height: 650px;
+  overflow: auto;
+}
+.graph-workbench [data-testid='mermaid-svg-container'] > svg {
+  min-width: 500px;
+}
+@media (max-width: 660px) {
+  .graph-workbench {
+    padding: 14px;
+  }
+  .graph-workbench [data-testid='react-flow-canvas'] {
+    height: 360px;
+  }
+  .graph-workbench select {
+    max-width: 100%;
+  }
+  .graph-workbench [data-testid='node-details-panel'] {
+    max-height: 500px;
+  }
+  .graph-workbench .react-flow__minimap {
+    display: none;
+  }
+  .graph-workbench [data-testid='mermaid-svg-container'] {
+    max-height: 400px;
+  }
+  .graph-workbench button {
+    min-width: 0;
+  }
+  .graph-workbench [data-testid='node-details-panel'] h4 {
+    font-size: 12px;
+  }
+}

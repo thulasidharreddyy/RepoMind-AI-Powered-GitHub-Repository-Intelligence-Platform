@@ -13,10 +13,14 @@ Communicates with the GitHub REST API v3 using httpx with:
 
 import asyncio
 import base64
+import contextvars
+import ipaddress
+import ssl
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple, Union
+import httpcore
 import httpx
 
 from app.code_analysis.file_filter import (
@@ -27,7 +31,16 @@ from app.code_analysis.file_filter import (
 )
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.security.url_validator import URLValidationError, validate_redirect_url
+from app.security.url_validator import (
+    ALLOWED_REDIRECT_HOSTS,
+    URLValidationError,
+    is_ip_blocked,
+    resolve_and_verify_host,
+    validate_outbound_url_and_resolve,
+    validate_outbound_url_structure,
+    validate_redirect_url,
+    validate_redirect_url_and_resolve,
+)
 
 logger = get_logger(__name__)
 
@@ -82,6 +95,172 @@ class GitTreeResult:
     mode: str  # "recursive" | "subtree_traversal"
 
 
+_PINNED_DNS_CONTEXT: contextvars.ContextVar[
+    Optional[Dict[Tuple[str, int], Tuple[str, ...]]]
+] = contextvars.ContextVar("github_pinned_dns", default=None)
+
+MAX_GITHUB_REDIRECTS = 5
+
+
+def _resolve_verified_pin(hostname: str, port: int) -> Tuple[str, ...]:
+    """
+    Validate host/port allowlist and return SSRF-verified IP addresses.
+    Reuses the active per-hop pinned resolution without issuing a second DNS lookup.
+    """
+    norm_host = (hostname or "").strip().lower()
+    target_port = int(port)
+    if target_port != 443:
+        raise URLValidationError("SSRF blocked: Outbound connections are restricted to port 443.")
+    if not norm_host or norm_host not in ALLOWED_REDIRECT_HOSTS:
+        raise URLValidationError(
+            f"SSRF blocked: Outbound connection to unauthorized host '{norm_host}' prohibited."
+        )
+
+    pinned_map = _PINNED_DNS_CONTEXT.get()
+    if pinned_map is not None and (norm_host, target_port) in pinned_map:
+        pinned_ips = pinned_map[(norm_host, target_port)]
+        if not pinned_ips:
+            raise URLValidationError(f"Could not resolve host '{norm_host}'.")
+        verified = []
+        for ip_str in pinned_ips:
+            if is_ip_blocked(ip_str):
+                raise URLValidationError(
+                    f"Resolved IP '{ip_str}' for host '{norm_host}' is in a restricted network range."
+                )
+            verified.append(ipaddress.ip_address(ip_str).compressed)
+        return tuple(verified)
+
+    return resolve_and_verify_host(norm_host, target_port)
+
+
+class SSRFBoundNetworkBackend(httpcore.AsyncNetworkBackend):
+    """
+    httpcore network backend enforcing DNS-to-connection IP pinning.
+
+    Connects strictly to IP literals validated in `url_validator` (bypassing any second
+    DNS lookup during TCP connect), rejects unauthorized hosts/ports/Unix sockets, and
+    preserves `httpcore`'s original `self._origin.host` for TLS SNI, X.509 hostname
+    verification, and the HTTP Host header.
+    """
+
+    def __init__(self, inner_backend: Optional[httpcore.AsyncNetworkBackend] = None) -> None:
+        self._inner = inner_backend or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: Optional[float] = None,
+        local_address: Optional[str] = None,
+        socket_options: Optional[Iterable[Any]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        norm_host = (host or "").strip().lower()
+        target_port = int(port)
+        try:
+            verified_ips = _resolve_verified_pin(norm_host, target_port)
+        except URLValidationError as exc:
+            raise GitHubSSRFError(str(exc), status_code=400) from exc
+
+        last_exc: Optional[Exception] = None
+        for ip_str in verified_ips:
+            if is_ip_blocked(ip_str):
+                raise GitHubSSRFError(
+                    f"Resolved IP '{ip_str}' for host '{norm_host}' is in a restricted network range.",
+                    status_code=400,
+                )
+            pinned_ip = ipaddress.ip_address(ip_str).compressed
+            try:
+                return await self._inner.connect_tcp(
+                    host=pinned_ip,
+                    port=target_port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_exc = exc
+                continue
+
+        if last_exc is not None:
+            raise last_exc
+        raise httpcore.ConnectError(f"Failed to connect to validated endpoints for '{norm_host}'.")
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: Optional[float] = None,
+        socket_options: Optional[Iterable[Any]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise GitHubSSRFError("SSRF blocked: Unix domain socket connections are prohibited.", status_code=400)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class SSRFPinnedHTTPTransport(httpx.AsyncHTTPTransport):
+    """
+    HTTPX AsyncHTTPTransport wired to `SSRFBoundNetworkBackend`.
+    Disables environment proxy inheritance (`trust_env=False`), enforces TLS verification,
+    and pins each request hop's resolved public IPs before socket connection.
+    """
+
+    def __init__(
+        self,
+        *,
+        verify: Union[ssl.SSLContext, str, bool] = True,
+        cert: Any = None,
+        http1: bool = True,
+        http2: bool = False,
+        limits: httpx.Limits = httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=5.0,
+        ),
+        retries: int = 0,
+        socket_options: Optional[Iterable[Any]] = None,
+        network_backend: Optional[httpcore.AsyncNetworkBackend] = None,
+        inner_network_backend: Optional[httpcore.AsyncNetworkBackend] = None,
+    ) -> None:
+        if verify is False:
+            raise ValueError("TLS certificate verification cannot be disabled on SSRFPinnedHTTPTransport.")
+        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=False)
+        self._network_backend = network_backend or SSRFBoundNetworkBackend(
+            inner_backend=inner_network_backend
+        )
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=http1,
+            http2=http2,
+            retries=retries,
+            socket_options=socket_options,
+            network_backend=self._network_backend,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            _, host, port = validate_outbound_url_structure(str(request.url))
+        except URLValidationError as exc:
+            raise GitHubSSRFError(str(exc), status_code=400) from exc
+
+        existing = _PINNED_DNS_CONTEXT.get()
+        if existing is not None and (host, port) in existing:
+            return await super().handle_async_request(request)
+
+        try:
+            verified_ips = resolve_and_verify_host(host, port)
+        except URLValidationError as exc:
+            raise GitHubSSRFError(str(exc), status_code=400) from exc
+
+        token = _PINNED_DNS_CONTEXT.set({(host, port): verified_ips})
+        try:
+            return await super().handle_async_request(request)
+        finally:
+            _PINNED_DNS_CONTEXT.reset(token)
+
+
 class GitHubClient:
     """
     Async client for GitHub REST API interactions.
@@ -105,7 +284,11 @@ class GitHubClient:
             except URLValidationError as exc:
                 raise GitHubSSRFError(str(exc), status_code=400) from exc
 
-    def __init__(self, token: Optional[str] = None):
+    def __init__(
+        self,
+        token: Optional[str] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ):
         self.token = token.strip() if token else None
         headers = {
             "Accept": "application/vnd.github.v3+json",
@@ -114,12 +297,14 @@ class GitHubClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
+        self._transport = transport or SSRFPinnedHTTPTransport(verify=True)
         self.client = httpx.AsyncClient(
             base_url=self.BASE_URL,
             headers=headers,
             timeout=float(settings.github_api_timeout),
-            follow_redirects=True,
-            event_hooks={"response": [self._validate_redirect]},
+            transport=self._transport,
+            follow_redirects=False,
+            trust_env=False,
         )
 
     async def __aenter__(self):
@@ -199,6 +384,83 @@ class GitHubClient:
         exp_wait = min(max_wait, min_wait * (2 ** attempt))
         return exp_wait, None
 
+    async def _send_with_ssrf_redirects(
+        self, method: str, path: str, **kwargs
+    ) -> httpx.Response:
+        """
+        Execute an outbound request with manual redirect handling where every hop
+        performs single-lookup DNS resolution, strict SSRF verification, and
+        IP connection pinning without trusting automatic HTTPX redirects.
+        """
+        request = self.client.build_request(method, path, **kwargs)
+        try:
+            current_url, current_host, current_port, pinned_ips = validate_outbound_url_and_resolve(
+                str(request.url)
+            )
+        except URLValidationError as exc:
+            raise GitHubSSRFError(str(exc), status_code=400) from exc
+
+        for hop in range(MAX_GITHUB_REDIRECTS + 1):
+            token = _PINNED_DNS_CONTEXT.set({(current_host, current_port): pinned_ips})
+            try:
+                response = await self.client.send(request)
+            finally:
+                _PINNED_DNS_CONTEXT.reset(token)
+
+            if not response.is_redirect:
+                return response
+
+            location = response.headers.get("Location")
+            base_url = str(response.request.url) if response.request else current_url
+            await response.aclose()
+
+            if not location:
+                raise GitHubSSRFError(
+                    "SSRF blocked: Redirect response missing Location header.",
+                    status_code=400,
+                )
+
+            try:
+                next_url, next_host, next_port, next_ips = validate_redirect_url_and_resolve(
+                    location, base_url=base_url
+                )
+            except URLValidationError as exc:
+                raise GitHubSSRFError(str(exc), status_code=400) from exc
+
+            if hop >= MAX_GITHUB_REDIRECTS:
+                raise GitHubAPIError(
+                    f"GitHub API exceeded maximum safe redirects ({MAX_GITHUB_REDIRECTS}).",
+                    status_code=502,
+                )
+
+            next_headers = httpx.Headers(request.headers)
+            next_headers.pop("host", None)
+            if next_host != current_host:
+                next_headers.pop("authorization", None)
+
+            next_method = request.method
+            if response.status_code in (301, 302, 303) and next_method not in ("GET", "HEAD"):
+                next_method = "GET"
+                next_headers.pop("content-length", None)
+                next_headers.pop("content-type", None)
+
+            # Construct httpx.Request directly on host change so client-level default
+            # headers (e.g. Authorization) are not re-injected after being stripped.
+            request = httpx.Request(
+                next_method,
+                next_url,
+                headers=next_headers,
+                extensions=dict(request.extensions),
+            )
+            current_url, current_host, current_port, pinned_ips = (
+                next_url,
+                next_host,
+                next_port,
+                next_ips,
+            )
+
+        raise GitHubAPIError("GitHub redirect resolution failed.", status_code=502)
+
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         """
         Execute an HTTP request with bounded retry logic for transient errors and rate limits.
@@ -207,10 +469,17 @@ class GitHubClient:
         max_attempts = max(1, int(settings.github_max_retries))
         min_wait = float(settings.github_retry_min_wait)
         max_wait = float(settings.github_retry_max_wait)
+        use_pinned_flow = (
+            isinstance(getattr(self.client, "_transport", None), SSRFPinnedHTTPTransport)
+            or not getattr(self.client, "follow_redirects", False)
+        )
 
         for attempt in range(max_attempts):
             try:
-                response = await self.client.request(method, path, **kwargs)
+                if use_pinned_flow:
+                    response = await self._send_with_ssrf_redirects(method, path, **kwargs)
+                else:
+                    response = await self.client.request(method, path, **kwargs)
             except (httpx.RequestError, httpx.TimeoutException) as exc:
                 if attempt + 1 >= max_attempts:
                     raise GitHubAPIError(f"GitHub network request failed: {exc}") from exc

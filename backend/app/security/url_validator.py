@@ -91,8 +91,11 @@ def is_ip_blocked(ip_str: str) -> bool:
         return True
 
 
-def _resolve_and_verify_host(hostname: str, port: int = 443) -> None:
-    """Resolve hostname via DNS and guarantee every resolved IP is publicly routable."""
+def resolve_and_verify_host(hostname: str, port: int = 443) -> Tuple[str, ...]:
+    """
+    Resolve hostname via DNS and guarantee every resolved IP is publicly routable.
+    Returns deduplicated canonical IP strings (preserving answer order) for connection pinning.
+    """
     try:
         addr_info = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
@@ -101,6 +104,8 @@ def _resolve_and_verify_host(hostname: str, port: int = 443) -> None:
     if not addr_info:
         raise URLValidationError(f"Could not resolve host '{hostname}'.")
 
+    verified_ips = []
+    seen = set()
     for entry in addr_info:
         sockaddr = entry[4]
         ip_str = sockaddr[0]
@@ -108,6 +113,15 @@ def _resolve_and_verify_host(hostname: str, port: int = 443) -> None:
             raise URLValidationError(
                 f"Resolved IP '{ip_str}' for host '{hostname}' is in a restricted network range."
             )
+        canonical_ip = ipaddress.ip_address(ip_str).compressed
+        if canonical_ip not in seen:
+            seen.add(canonical_ip)
+            verified_ips.append(canonical_ip)
+
+    return tuple(verified_ips)
+
+
+_resolve_and_verify_host = resolve_and_verify_host
 
 
 def _validate_url_basics(url: str) -> None:
@@ -204,53 +218,124 @@ def validate_github_url(url: str) -> Tuple[str, str, str]:
     return owner, repo, canonical_url
 
 
+def validate_outbound_url_structure(
+    url: str,
+    *,
+    base_url: Optional[str] = None,
+    allowed_hosts: Tuple[str, ...] = ALLOWED_REDIRECT_HOSTS,
+    error_context: str = "Outbound",
+) -> Tuple[str, str, int]:
+    """
+    Validate an outbound HTTP target or redirect destination syntactically against
+    scheme, host allowlist, embedded credentials, custom ports, and traversal controls
+    without performing DNS resolution yet.
+    """
+    if not url or not isinstance(url, str):
+        raise URLValidationError(
+            "Redirect Location header is empty or invalid."
+            if base_url is not None
+            else f"{error_context} URL is empty or invalid."
+        )
+
+    cleaned = url.strip()
+    _validate_url_basics(cleaned)
+
+    if base_url is not None:
+        raw_parsed = urlparse(cleaned)
+        if raw_parsed.scheme and raw_parsed.scheme.lower() != "https":
+            raise URLValidationError(
+                f"SSRF blocked: Redirect uses disallowed scheme '{raw_parsed.scheme}'. HTTPS is required."
+            )
+        resolved_url = urljoin(base_url, cleaned)
+        _validate_url_basics(resolved_url)
+    else:
+        resolved_url = cleaned
+
+    try:
+        parsed = urlparse(resolved_url)
+    except Exception as e:
+        raise URLValidationError(f"Invalid {error_context.lower()} URL format: {e}")
+
+    if parsed.scheme.lower() != "https":
+        if base_url is not None:
+            raise URLValidationError(
+                f"SSRF blocked: Redirect resolved to non-HTTPS scheme '{parsed.scheme}'."
+            )
+        raise URLValidationError(
+            f"SSRF blocked: Outbound request requires HTTPS scheme (got '{parsed.scheme}')."
+        )
+
+    if parsed.username is not None or parsed.password is not None:
+        raise URLValidationError(
+            "SSRF blocked: Embedded credentials in redirect URL are prohibited."
+            if base_url is not None
+            else "SSRF blocked: Embedded credentials in outbound URL are prohibited."
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise URLValidationError(f"SSRF blocked: Invalid port in URL: {e}")
+    if port is not None and port != 443:
+        raise URLValidationError(
+            "SSRF blocked: Custom ports in redirect URLs are prohibited."
+            if base_url is not None
+            else "SSRF blocked: Custom ports in outbound URLs are prohibited."
+        )
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or hostname not in allowed_hosts:
+        if base_url is not None:
+            raise URLValidationError(
+                f"SSRF blocked: Redirect to unauthorized host '{hostname}' prohibited."
+            )
+        raise URLValidationError(
+            f"SSRF blocked: Outbound request to unauthorized host '{hostname}' prohibited."
+        )
+
+    return resolved_url, hostname, 443
+
+
+def validate_outbound_url_and_resolve(
+    url: str,
+    *,
+    base_url: Optional[str] = None,
+    allowed_hosts: Tuple[str, ...] = ALLOWED_REDIRECT_HOSTS,
+    error_context: str = "Outbound",
+) -> Tuple[str, str, int, Tuple[str, ...]]:
+    """
+    Validate outbound URL structure, resolve DNS once, verify all resolved IPs are public,
+    and return `(resolved_url, hostname, port, verified_ips)` for connection pinning.
+    """
+    resolved_url, hostname, port = validate_outbound_url_structure(
+        url,
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        error_context=error_context,
+    )
+    verified_ips = resolve_and_verify_host(hostname, port)
+    return resolved_url, hostname, port, verified_ips
+
+
+def validate_redirect_url_and_resolve(
+    location: str, base_url: str
+) -> Tuple[str, str, int, Tuple[str, ...]]:
+    """
+    Validate an HTTP 3xx redirect destination and return pinned validated IPs.
+    """
+    return validate_outbound_url_and_resolve(
+        location,
+        base_url=base_url,
+        allowed_hosts=ALLOWED_REDIRECT_HOSTS,
+        error_context="Redirect",
+    )
+
+
 def validate_redirect_url(location: str, base_url: str) -> str:
     """
     Validate an HTTP 3xx redirect destination against strict SSRF protections.
     Enforces HTTPS scheme, approved GitHub domains, no embedded credentials or custom ports,
     and verifies all resolved IPs are public (never private, loopback, or metadata).
     """
-    if not location or not isinstance(location, str):
-        raise URLValidationError("Redirect Location header is empty or invalid.")
-
-    location = location.strip()
-    _validate_url_basics(location)
-
-    # Reject direct literal non-https schemes (e.g. file://, javascript:, data:, http://)
-    raw_parsed = urlparse(location)
-    if raw_parsed.scheme and raw_parsed.scheme.lower() != "https":
-        raise URLValidationError(
-            f"SSRF blocked: Redirect uses disallowed scheme '{raw_parsed.scheme}'. HTTPS is required."
-        )
-
-    resolved_url = urljoin(base_url, location)
-    _validate_url_basics(resolved_url)
-
-    try:
-        parsed = urlparse(resolved_url)
-    except Exception as e:
-        raise URLValidationError(f"Invalid redirect URL format: {e}")
-
-    if parsed.scheme.lower() != "https":
-        raise URLValidationError(
-            f"SSRF blocked: Redirect resolved to non-HTTPS scheme '{parsed.scheme}'."
-        )
-
-    if parsed.username is not None or parsed.password is not None:
-        raise URLValidationError("SSRF blocked: Embedded credentials in redirect URL are prohibited.")
-
-    try:
-        port = parsed.port
-    except ValueError as e:
-        raise URLValidationError(f"SSRF blocked: Invalid port in redirect URL: {e}")
-    if port is not None and port != 443:
-        raise URLValidationError("SSRF blocked: Custom ports in redirect URLs are prohibited.")
-
-    hostname = (parsed.hostname or "").lower()
-    if not hostname or hostname not in ALLOWED_REDIRECT_HOSTS:
-        raise URLValidationError(
-            f"SSRF blocked: Redirect to unauthorized host '{hostname}' prohibited."
-        )
-
-    _resolve_and_verify_host(hostname, 443)
+    resolved_url, _, _, _ = validate_redirect_url_and_resolve(location, base_url=base_url)
     return resolved_url

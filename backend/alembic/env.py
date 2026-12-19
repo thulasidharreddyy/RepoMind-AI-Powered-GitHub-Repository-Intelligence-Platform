@@ -32,11 +32,14 @@ from app.models import (  # noqa: F401
     AgentSourceReference,
     AgentStepLog,
     CodeUnit,
+    Comparison,
+    ComparisonSourceReference,
     Conversation,
     Message,
     Repository,
     RepositoryFile,
     SourceReference,
+    User,
 )
 
 # Alembic Config object (gives access to alembic.ini values)

@@ -15,8 +15,9 @@ while Redis/Celery remain deferred). Multi-worker deployments require distribute
 """
 
 import asyncio
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Optional, Set, Tuple
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from typing import Any, AsyncIterator, Callable, Coroutine, Iterator, Optional, Sequence, Set, Tuple
 from uuid import UUID
 import weakref
 
@@ -37,13 +38,22 @@ _INFERENCE_SEMS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, d
 _ACTIVE_AGENT_RUNS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[UUID, Tuple[asyncio.Task[Any], Optional[UUID]]]]" = (
     weakref.WeakKeyDictionary()
 )
+_ACTIVE_COMPARISONS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[UUID, Tuple[asyncio.Task[Any], UUID, UUID]]]" = (
+    weakref.WeakKeyDictionary()
+)
 _ADMISSION_SLOTS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, int]" = (
     weakref.WeakKeyDictionary()
 )
 _LINGERING_AGENT_TASKS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Set[asyncio.Task[Any]]]" = (
     weakref.WeakKeyDictionary()
 )
+# Cancelling a task awaiting a worker thread would hide the still-running read.
+_DRAIN_ONLY_TASKS: "weakref.WeakSet[asyncio.Task[Any]]" = weakref.WeakSet()
+_AGENT_VECTOR_READS: ContextVar[Optional["AgentVectorReads"]] = ContextVar(
+    "agent_vector_reads", default=None
+)
 _SHUTTING_DOWN_LOOPS: "weakref.WeakSet[asyncio.AbstractEventLoop]" = weakref.WeakSet()
+_CLOSED_AGENT_WRITES: "weakref.WeakSet[asyncio.AbstractEventLoop]" = weakref.WeakSet()
 
 
 class RepositoryBusyError(Exception):
@@ -142,6 +152,30 @@ def acquire_repository_read_lease(
         _REPO_READERS_BY_LOOP[loop] = readers
     readers[repo_id] = int(readers.get(repo_id, 0)) + 1
     return RepositoryReadLease(loop, repo_id)
+
+
+def acquire_dual_repository_read_leases(
+    repo_a_id: UUID,
+    repo_b_id: UUID,
+    conflict_message: str = (
+        "One of the target repositories is currently locked for ingestion, analysis, embedding sync, or deletion."
+    ),
+) -> Tuple[RepositoryReadLease, RepositoryReadLease]:
+    """
+    Atomically acquire read leases for both distinct repositories in canonical UUID order,
+    releasing the first lease immediately if the second repository is locked/busy.
+    Returned tuple order matches `(repo_a_id, repo_b_id)`.
+    """
+    ordered = sorted([repo_a_id, repo_b_id], key=str)
+    first_lease = acquire_repository_read_lease(ordered[0], conflict_message=conflict_message)
+    try:
+        second_lease = acquire_repository_read_lease(ordered[1], conflict_message=conflict_message)
+    except Exception:
+        first_lease.release()
+        raise
+    if ordered[0] == repo_a_id:
+        return first_lease, second_lease
+    return second_lease, first_lease
 
 
 @asynccontextmanager
@@ -296,17 +330,77 @@ def is_agent_run_active(run_id: UUID) -> bool:
     return True
 
 
+def register_active_comparison(
+    comparison_id: UUID,
+    task: "asyncio.Task[Any]",
+    *,
+    repo_a_id: UUID,
+    repo_b_id: UUID,
+) -> None:
+    """Track an active two-repository comparison background task on the current loop."""
+    loop = asyncio.get_running_loop()
+    comps = _ACTIVE_COMPARISONS_BY_LOOP.get(loop)
+    if comps is None:
+        comps = {}
+        _ACTIVE_COMPARISONS_BY_LOOP[loop] = comps
+    comps[comparison_id] = (task, repo_a_id, repo_b_id)
+
+
+def unregister_active_comparison(
+    comparison_id: UUID, task: Optional["asyncio.Task[Any]"] = None
+) -> None:
+    """Remove an active comparison task from tracking only if caller owns it (or omitted)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    comps = _ACTIVE_COMPARISONS_BY_LOOP.get(loop)
+    if not comps:
+        return
+    entry = comps.get(comparison_id)
+    if entry is None:
+        return
+    if task is None or entry[0] is task:
+        comps.pop(comparison_id, None)
+
+
+def is_comparison_active(comparison_id: UUID) -> bool:
+    """Return True if `comparison_id` currently has an unfinished execution task."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    comps = _ACTIVE_COMPARISONS_BY_LOOP.get(loop)
+    if not comps:
+        return False
+    entry = comps.get(comparison_id)
+    if entry is None:
+        return False
+    if entry[0].done():
+        comps.pop(comparison_id, None)
+        return False
+    return True
+
+
 def has_active_agent_runs_for_repo(repo_id: UUID) -> bool:
-    """Return True if any unfinished AgentRun task is associated with `repo_id`."""
+    """Return True if any unfinished AgentRun or Comparison task references `repo_id`."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
     runs = _ACTIVE_AGENT_RUNS_BY_LOOP.get(loop)
-    if not runs:
-        return False
-    _prune_done_agent_runs(runs)
-    return any(entry_repo_id == repo_id for (_task, entry_repo_id) in runs.values())
+    if runs:
+        _prune_done_agent_runs(runs)
+        if any(entry_repo_id == repo_id for (_task, entry_repo_id) in runs.values()):
+            return True
+    comps = _ACTIVE_COMPARISONS_BY_LOOP.get(loop)
+    if comps:
+        done_ids = [cid for cid, (task, _a, _b) in comps.items() if task.done()]
+        for cid in done_ids:
+            comps.pop(cid, None)
+        if any(repo_id in (ra, rb) for (_t, ra, rb) in comps.values()):
+            return True
+    return False
 
 
 def get_active_agent_run_count() -> int:
@@ -384,6 +478,16 @@ def reset_agent_shutdown() -> None:
     except RuntimeError:
         return
     _SHUTTING_DOWN_LOOPS.discard(loop)
+    _CLOSED_AGENT_WRITES.discard(loop)
+
+
+def close_agent_writes() -> None:
+    """Seal late stream cleanup after the last live writer exits, before disposal."""
+    _CLOSED_AGENT_WRITES.add(asyncio.get_running_loop())
+
+
+def agent_writes_closed() -> bool:
+    return asyncio.get_running_loop() in _CLOSED_AGENT_WRITES
 
 
 def is_agent_shutdown_in_progress() -> bool:
@@ -395,15 +499,20 @@ def is_agent_shutdown_in_progress() -> bool:
     return loop in _SHUTTING_DOWN_LOOPS
 
 
+def ensure_agent_admission_open() -> None:
+    """Reject both new reservations and first use of a stream prepared before shutdown."""
+    if is_agent_shutdown_in_progress():
+        raise ApplicationShuttingDownError(
+            "Service is shutting down and not accepting new agent executions."
+        )
+
+
 def reserve_agent_run_slot(max_concurrent: Optional[int] = None) -> AgentAdmissionLease:
     """
     Atomically reserve one agent execution admission slot before yielding to any `await`.
     Rejects immediately during shutdown and respects both reserved slots and active tasks.
     """
-    if is_agent_shutdown_in_progress():
-        raise ApplicationShuttingDownError(
-            "Service is shutting down and not accepting new agent executions."
-        )
+    ensure_agent_admission_open()
     limit = max(
         1,
         int(settings.agent_max_concurrent_runs if max_concurrent is None else max_concurrent),
@@ -420,11 +529,8 @@ def reserve_agent_run_slot(max_concurrent: Optional[int] = None) -> AgentAdmissi
     return AgentAdmissionLease(loop)
 
 
-def register_lingering_agent_task(task: "asyncio.Task[Any]") -> None:
-    """
-    Track a background SSE/cleanup task that exceeded its bounded drain timeout so
-    ownership is never lost and server shutdown/tests can observe or drain it cleanly.
-    """
+def register_lingering_agent_task(task: "asyncio.Task[Any]", *, cancel_on_shutdown: bool = True) -> None:
+    """Keep work that outlives its caller visible to the bounded shutdown drain."""
     if task.done():
         return
     try:
@@ -435,6 +541,10 @@ def register_lingering_agent_task(task: "asyncio.Task[Any]") -> None:
     if tasks is None:
         tasks = set()
         _LINGERING_AGENT_TASKS_BY_LOOP[loop] = tasks
+    if not cancel_on_shutdown:
+        _DRAIN_ONLY_TASKS.add(task)
+    if task in tasks:
+        return
     tasks.add(task)
 
     def _discard(done: "asyncio.Task[Any]") -> None:
@@ -443,6 +553,77 @@ def register_lingering_agent_task(task: "asyncio.Task[Any]") -> None:
             bucket.discard(done)
 
     task.add_done_callback(_discard)
+
+
+class AgentVectorReads:
+    """Keep a run's leases until its last offloaded vector operation returns."""
+
+    def __init__(self) -> None:
+        self._pending: Set[asyncio.Task[Any]] = set()
+        self._on_idle: Optional[Callable[[], None]] = None
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        # Child tasks inherit this run's owner, including calls through RAG or tools.
+        token = _AGENT_VECTOR_READS.set(self)
+        try:
+            yield
+        finally:
+            _AGENT_VECTOR_READS.reset(token)
+
+    def release_when_idle(
+        self,
+        admission: AgentAdmissionLease,
+        reader: Optional[RepositoryReadLease],
+        *,
+        extra_readers: Sequence[RepositoryReadLease] = (),
+    ) -> None:
+        def release() -> None:
+            for extra in extra_readers:
+                extra.release()
+            if reader is not None:
+                reader.release()
+            admission.release()
+
+        if not self._pending:
+            release()
+            return
+        # The caller can finish immediately. Shutdown must wait for these tasks
+        # without cancelling the futures that signal actual thread completion.
+        for task in self._pending:
+            register_lingering_agent_task(task, cancel_on_shutdown=False)
+        self._on_idle = release
+
+    async def run(self, operation: Coroutine[Any, Any, Any]) -> Any:
+        async def read():
+            try:
+                return await operation
+            finally:
+                # Release synchronously before the last task becomes done.
+                # A drain can see task.done() before a done callback runs.
+                self._pending.discard(task)
+                if not self._pending and self._on_idle is not None:
+                    release, self._on_idle = self._on_idle, None
+                    release()
+
+        task = asyncio.create_task(read())
+        self._pending.add(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Hand off before the pipeline can finish, even if its own lease
+            # release callback has not run yet.
+            register_lingering_agent_task(task, cancel_on_shutdown=False)
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            raise
+
+
+async def run_vector_read(operation: Coroutine[Any, Any, Any]) -> Any:
+    """Shield offloaded work only inside an agent's repository read scope."""
+    owner = _AGENT_VECTOR_READS.get()
+    if owner is None:
+        return await operation
+    return await owner.run(operation)
 
 
 def get_lingering_agent_task_count() -> int:
@@ -475,7 +656,7 @@ async def drain_lingering_agent_tasks(timeout: float = 5.0) -> int:
     live = [t for t in list(tasks) if not t.done()]
     for t in live:
         # Avoid re-cancelling tasks already unwinding inside `asyncio.wait_for` on Python 3.11
-        if t.cancelling() == 0:
+        if t not in _DRAIN_ONLY_TASKS and t.cancelling() == 0:
             t.cancel()
     if live:
         try:
@@ -488,17 +669,25 @@ async def drain_lingering_agent_tasks(timeout: float = 5.0) -> int:
     return get_lingering_agent_task_count()
 
 
-def get_tracked_agent_task_count() -> int:
-    """Return total unfinished tracked tasks (active runs + lingering background tasks)."""
+def _tracked_agent_tasks() -> Set[asyncio.Task[Any]]:
+    """Snapshot active and lingering tasks, counting a pipeline only once."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return 0
+        return set()
     unique_live: Set[asyncio.Task[Any]] = set()
     runs = _ACTIVE_AGENT_RUNS_BY_LOOP.get(loop)
     if runs:
         _prune_done_agent_runs(runs)
         for t, _ in runs.values():
+            if not t.done():
+                unique_live.add(t)
+    comps = _ACTIVE_COMPARISONS_BY_LOOP.get(loop)
+    if comps:
+        done_ids = [cid for cid, (t, _a, _b) in comps.items() if t.done()]
+        for cid in done_ids:
+            comps.pop(cid, None)
+        for t, _a, _b in comps.values():
             if not t.done():
                 unique_live.add(t)
     ling = _LINGERING_AGENT_TASKS_BY_LOOP.get(loop)
@@ -509,48 +698,39 @@ def get_tracked_agent_task_count() -> int:
         for t in ling:
             if not t.done():
                 unique_live.add(t)
-    return len(unique_live)
+    return unique_live
 
 
-async def drain_all_agent_tasks(timeout: float = 10.0) -> int:
-    """
-    Enter shutdown gate, cancel all active & lingering agent tasks safely, and wait up to `timeout`.
-    Returns count of tracked tasks still running after the deadline expires.
+def get_tracked_agent_task_count() -> int:
+    return len(_tracked_agent_tasks())
+
+
+async def drain_all_agent_tasks(
+    timeout: float = 10.0,
+    *,
+    pending_writes: Optional[Callable[[], Set[asyncio.Task[Any]]]] = None,
+) -> int:
+    """Cancel execution once and let terminal writes flush under one shared deadline.
+
+    A cancelled request can register another task or schedule a database retry while
+    unwinding. Refresh both registries until quiescent. asyncio.wait never cancels a
+    write or waits beyond the deadline for a child that ignores cancellation.
     """
     begin_agent_shutdown()
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return 0
-
-    candidates: Set[asyncio.Task[Any]] = set()
-    runs = _ACTIVE_AGENT_RUNS_BY_LOOP.get(loop)
-    if runs:
-        _prune_done_agent_runs(runs)
-        for t, _ in runs.values():
-            if not t.done():
-                candidates.add(t)
-    ling = _LINGERING_AGENT_TASKS_BY_LOOP.get(loop)
-    if ling:
-        for t in list(ling):
-            if not t.done():
-                candidates.add(t)
-
-    current_task = asyncio.current_task()
-    if current_task is not None:
-        candidates.discard(current_task)
-
-    for t in candidates:
-        if t.cancelling() == 0:
-            t.cancel()
-
-    if candidates:
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(asyncio.gather(*list(candidates), return_exceptions=True)),
-                timeout=max(0.05, float(timeout)),
-            )
-        except (asyncio.TimeoutError, TimeoutError):
-            pass
-
-    return get_tracked_agent_task_count()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout)
+    current = asyncio.current_task()
+    cancelled = set()
+    while True:
+        tasks = _tracked_agent_tasks()
+        for task in tasks:
+            if task is current or task in cancelled or task in _DRAIN_ONLY_TASKS or task.cancelling():
+                continue
+            task.cancel()
+            cancelled.add(task)
+        if pending_writes is not None:
+            tasks.update(pending_writes())
+        remaining = deadline - loop.time()
+        if not tasks or remaining <= 0 or current in tasks:
+            return len(tasks)
+        await asyncio.wait(tasks, timeout=min(remaining, 0.1), return_when=asyncio.FIRST_COMPLETED)

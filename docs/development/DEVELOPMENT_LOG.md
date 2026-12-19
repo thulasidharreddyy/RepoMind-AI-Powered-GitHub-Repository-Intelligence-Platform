@@ -860,3 +860,299 @@ Implement persistent local vector embeddings and ChromaDB storage linked 1:1 wit
 
 ### Final Verdict
 **PHASE 6 FINAL REMEDIATION 2 COMPLETE – PENDING INDEPENDENT RE-AUDIT** *(Phase 7 remains **NOT STARTED – AWAITING EXPLICIT USER APPROVAL**.)*
+
+---
+
+### Step 21 — Phase 6 Transition & Phase 7 Multi-Repository Comparison Implementation (`2026-12-15`)
+
+- **Phase 6 Handoff Baseline:** Preserved all Codex Phase 6 remediations through [`PHASE6_FINAL_REMEDIATION_7.md`](../verification/PHASE6_FINAL_REMEDIATION_7.md); documented Phase 6 per user authorization as functionally implemented with temporarily accepted limitations (latest independent audit [`PHASE6_FINAL_INDEPENDENT_AUDIT_POST_REMEDIATION_7.md`](../verification/PHASE6_FINAL_INDEPENDENT_AUDIT_POST_REMEDIATION_7.md) verdict `NOT READY`: A4 `named_expression`/`for_statement` redirect provenance limitation and full Phase 6 PostgreSQL integration verification deferred to final project QA).
+- **Schema & Migration (`0010_phase7_comparison`):** Created `backend/app/models/comparison.py` (`Comparison`, `ComparisonSourceReference`) and `backend/alembic/versions/0010_phase7_multi_repo_comparison.py` (`down_revision="0009_phase6_final_remediation"`) with `ON DELETE SET NULL` repository FKs + preserved full-name/source snapshots, `ck_comparisons_distinct_repos`, `ck_comparisons_grounding_invariant`, and `ck_comparison_source_refs_side`. Updated `backend/app/models/__init__.py` and `backend/alembic/env.py`.
+- **Comparison Domain & Service:**
+  - `backend/app/comparison/`: deterministic PostgreSQL `metrics.py` (`collect_repo_comparison_metrics`), strict side-namespaced `[A:path:start-end]` / `[B:path:start-end]` `citations.py` (`validate_comparison_citations`, two-sided `grounded` vs single-sided `partially_grounded`, markdown `parse_comparison_llm_output`), and `prompts.py` (`build_comparison_messages` with balanced 50/50 per-side token budget under `ModelTokenCounter`, delimiter escaping incl. `U+061C` & comparison tags, 4-backtick fences, sandwich reminder).
+  - `backend/app/services/comparison_service.py` & `backend/app/schemas/comparison.py`: REST (`POST /run`, `GET ""`, `GET /{comparison_id}`, `DELETE /{comparison_id}`) and SSE (`POST /stream`) mounted at `/api/v1/comparisons` via `backend/app/api/v1/endpoints/comparisons.py` and `backend/app/api/v1/router.py`.
+  - Shared concurrency & safety: dual repository read leases + tracked comparison tasks in `backend/app/services/concurrency.py`, `HTTP 409` delete guard for active `running` comparisons in `backend/app/services/repository_service.py`, shared `agent_max_concurrent_runs=8` admission cap and `OLLAMA_MAX_CONCURRENT_INFERENCES=1` semaphore, startup recovery + bounded shutdown drain in `backend/app/main.py`.
+- **Frontend UI:** Added `frontend/src/components/ComparisonPanel.tsx` and mounted it in `frontend/src/App.tsx`, displaying metrics comparison, axis sections, `[A:...]` / `[B:...]` provenance tabs, two-sided grounding badges, and saved comparison history.
+- **Verification (captured after final edits):**
+  - Backend unit tests (`pytest tests/unit -v`): **201 passed in 16.77s** (including **9/9** in `tests/unit/test_phase7_comparison_unit.py` + all Codex Phase 6 suites).
+  - Ephemeral isolated PostgreSQL 16 integration (`test_phase7_comparison_integration.py`, `test_phase6_shutdown.py`, `test_deletion_and_concurrency_integration.py`): **11 passed in 30.72s** (including `0010` upgrade/downgrade/upgrade roundtrip, E2E Tree-sitter + `BAAI/bge-small-en-v1.5` retrieval w/ `_FakeComparisonChatModel`, `ON DELETE SET NULL` snapshot survival, `HTTP 409` delete block on running comparison, and startup interrupted-comparison recovery; ephemeral container removed cleanly afterward).
+  - Frontend (`npm test; npm run lint; npm run build`): Vitest **17 passed** across 3 files (`ComparisonPanel.test.tsx` **3/3**, `AgentWorkflowPanel.test.tsx` **6/6**, `RagChatPanel.test.tsx` **8/8**), `eslint .` exit 0, `tsc -b && vite build` clean (`3.89s`).
+- **Remaining / Deferred Verification:** Live Ollama acceptance run comparing `tiangolo/fastapi` vs `pallets/flask` with real `qwen2.5:3b` and full Phase 6 PostgreSQL integration suites (`test_agents_integration.py`, `test_phase6_audit_remediation_integration.py`) were not executed in this step and remain deferred. **Phase 8 remains `NOT STARTED – AWAITING EXPLICIT USER APPROVAL`.**
+
+---
+
+### Step 22 — Phase 7 PG Verification Addendum & Phase 8 Architecture / Dependency Visualization (`2026-12-15`)
+
+- **Phase 7 Isolated PostgreSQL Verification & Approval:** Completed dedicated isolated PG 16 verification (`11/11` integration tests + `alembic current`/`alembic check` clean in ephemeral container) and added addendum to [`PHASE7_FINAL_INDEPENDENT_AUDIT.md`](../verification/PHASE7_FINAL_INDEPENDENT_AUDIT.md#L83-L135). Phase 7 recorded as **COMPLETED (WITH DOCUMENTED NON-BLOCKING LIMITATIONS)**.
+- **Phase 8 Backend (`backend/app/architecture/`, `schemas/architecture.py`, `services/dependency_graph_service.py`, `api/v1/endpoints/architecture.py`):**
+  - Reused stored `RepositoryFile` and Phase 3 Tree-sitter `CodeUnit` (`unit_type == "import"`) records without introducing new DB tables or migrations (`0010_phase7_comparison` remains head).
+  - Implemented multi-language import resolution (`python`, `javascript`, `typescript`, `go`, `java`, `c`, `cpp`) with Tree-sitter Python snippet parsing (`from . import a, b`, multi-imports), `go.mod` prefix detection, POSIX root-escape blocking, duplicate edge aggregation, iterative Tarjan SCC cycle detection, bounded filtering (`include_external`, `language`, `path_prefix`, `max_nodes`, `max_edges`), and `acquire_repository_read` lease coordination (`GET /api/v1/repositories/{repo_id}/dependency-graph`).
+  - Separated sanitized `flowchart LR` generation (`mermaid_generator.py`) using opaque IDs (`N0`, `N1`, ...) and strict label sanitization.
+- **Phase 8 Frontend (`frontend/src/components/DependencyGraphPanel.tsx`, `MermaidDiagramView.tsx`, `utils/mermaidSanitizer.ts`, `RepositoryManager.tsx`, `App.tsx`):**
+  - Added `mermaid` (`^12.4.1`) alongside existing `@xyflow/react` (`^12.12.1`), building interactive React Flow canvas (zoom, pan, controls, minimap, node selection, incoming/outgoing dependency links), `Back to Repository` <-> `Inspect Graph` navigation, `securityLevel: 'strict'` + `htmlLabels: false` Mermaid rendering, XML DOM SVG sanitization, and graceful error/empty/loading/oversized fallbacks.
+- **Observed Verification (captured after final edits):**
+  - Backend unit tests (`pytest -v -p no:cacheprovider tests/unit`): **208 passed in 21.85s** (including **7/7** in `tests/unit/test_phase8_architecture_unit.py`).
+  - Isolated PostgreSQL 16 integration (`tests/integration/test_phase8_architecture_integration.py` + `tests/integration/test_deletion_and_concurrency_integration.py` in ephemeral `postgres:16-alpine` removed afterward): **8 passed in 5.60s**, `alembic current` at `0010_phase7_comparison (head)`, `alembic check` clean.
+  - Frontend (`npm test; npm run lint; npm run build`): Vitest **20 passed** across 4 files (`DependencyGraphPanel.test.tsx` **3/3**, `ComparisonPanel.test.tsx` **3/3**, `AgentWorkflowPanel.test.tsx` **6/6**, `RagChatPanel.test.tsx` **8/8**), `eslint .` exit `0` (`0` errors, `0` warnings), `tsc -b && vite build` clean (`28.67s`).
+- **Status:** **Phase 8 IMPLEMENTED — PENDING INDEPENDENT REVIEW** ([`docs/17_ARCHITECTURE_VISUALIZATION.md`](../17_ARCHITECTURE_VISUALIZATION.md)); Phase 9 remains **NOT STARTED – AWAITING INDEPENDENT PHASE 8 REVIEW & EXPLICIT USER APPROVAL**.
+
+---
+
+### Step 23 — Phase 8 Approval & Phase 9 Database & User Management Implementation (`2026-12-15`)
+
+- **Phase 8 Acceptance:** Recorded Phase 8 as **COMPLETED (WITH DOCUMENTED NON-BLOCKING LIMITATIONS)** following independent approval; Phase 9 explicitly authorized by user.
+- **Database Schema & Reversible Migration (`0011_phase9_users`):**
+  - Added [`backend/app/models/user.py`](../../backend/app/models/user.py) (`users` table with unique/indexed lowercase `email`, `full_name`, `password_hash`, `is_active`, timestamps).
+  - Created [`backend/alembic/versions/0011_phase9_users_and_ownership.py`](../../backend/alembic/versions/0011_phase9_users_and_ownership.py) (`down_revision="0010_phase7_comparison"`): adds nullable indexed `user_id` (`ON DELETE CASCADE`) to `repositories`, `conversations`, `agent_runs`, and `comparisons` preserving pre-Phase-9 `user_id IS NULL` rows cleanly, drops global unique `ix_repositories_full_name` (`unique=False`), and creates `uq_repositories_user_full_name(user_id, full_name)` so distinct users can connect identical upstream repository URLs independently. Updated `models/__init__.py` and `alembic/env.py`.
+- **Authentication Core & Endpoints ([`backend/app/security/auth.py`](../../backend/app/security/auth.py), [`schemas/auth.py`](../../backend/app/schemas/auth.py), [`services/auth_service.py`](../../backend/app/services/auth_service.py), [`api/deps.py`](../../backend/app/api/deps.py), [`api/v1/endpoints/auth.py`](../../backend/app/api/v1/endpoints/auth.py)):**
+  - Implemented direct salted `bcrypt==5.0.0` (`BCRYPT_WORK_FACTOR=12`, `8–72` UTF-8 byte checks, `constant_time_dummy_verify()` on unknown email), `python-jose` signed JWT access (`30m`) & refresh (`7d`) tokens (`iss="repomind"`, `token_type` enforcement), and `POST /api/v1/auth/register`, `POST /login`, `POST /refresh`, `GET /me` (`config.py` `jwt_algorithm` + token lifetime validators).
+- **Per-User Ownership & Anti-Enumeration Isolation:**
+  - Protected all `/repositories/*` (incl. `/dependency-graph`), `/chat/*`, `/agents/*`, and `/comparisons/*` routes with `Depends(get_current_user)` while `/api/v1/health` and public `/auth/{register,login,refresh}` stay open.
+  - Enforced `user_id` scoping inside `RepositoryService`, `CodeIntelligenceService`, `VectorIndexingService`, `DependencyGraphService`, `CodeRetriever`, `RagService`, `AgentService` (also verifying `conversation_id`), and `ComparisonService` (verifying both `repository_a_id` and `repository_b_id`), checking ownership **before** busy/deleting/running `409` checks so unauthorized UUIDs always fail with `HTTP 404 Not Found`.
+- **Minimal Frontend Authentication (`frontend/src/`):**
+  - Added [`utils/authStorage.ts`](../../frontend/src/utils/authStorage.ts), [`utils/authFetch.ts`](../../frontend/src/utils/authFetch.ts) (Bearer injection + single-flight `POST /api/v1/auth/refresh` retry on `401` + pass-through when unauthenticated), and [`components/AuthPanel.tsx`](../../frontend/src/components/AuthPanel.tsx); integrated session state, Sign Out action, and `key={authUser.id}` panel isolation in `App.tsx`; updated `RepositoryManager.tsx`, `RagChatPanel.tsx`, `AgentWorkflowPanel.tsx`, `ComparisonPanel.tsx`, and `DependencyGraphPanel.tsx` to use `authFetch`.
+- **Observed Verification (captured after final code/test edits):**
+  - Backend unit tests (`pytest -q -p no:cacheprovider tests/unit`): **217 passed in 17.32s** (`0` failed, `0` skipped), including **6/6** in `tests/unit/test_phase9_auth_unit.py`.
+  - Ephemeral isolated PostgreSQL 16 (`postgres:16-alpine`, `repomind_test`, removed afterward; dev `repomind` untouched): **45 passed in 66.75s** across 10 sequential integration suites (`test_phase9_auth_and_isolation_integration.py` `3/3`, `test_repositories_api.py` `6/6`, `test_repository_audit.py` `9/9`, `test_deletion_and_concurrency_integration.py` `7/7`, `test_embeddings_integration.py` `4/4`, `test_rag_integration.py` `7/7`, `test_agents_integration.py` `3/3`, `test_phase6_shutdown.py` `1/1`, `test_phase7_comparison_integration.py` `3/3`, `test_phase8_architecture_integration.py` `2/2`), plus `alembic current` (`0011_phase9_users (head)`) and `alembic check` (`No new upgrade operations detected.`). (`test_phase6_audit_remediation_integration.py` remains deferred to final QA.)
+  - Frontend (`npm test; npm run lint; npm run build`): Vitest **23 passed** across 5 files (`AuthPanel.test.tsx` **3/3**, `DependencyGraphPanel.test.tsx` **3/3**, `ComparisonPanel.test.tsx` **3/3**, `AgentWorkflowPanel.test.tsx` **6/6**, `RagChatPanel.test.tsx` **8/8**), `eslint .` exit `0`, `tsc -b && vite build` clean (`17.93s`).
+- **Status:** **Phase 9 IMPLEMENTED — PENDING INDEPENDENT REVIEW** ([`docs/18_USER_MANAGEMENT_AND_AUTH.md`](../18_USER_MANAGEMENT_AND_AUTH.md)); Phase 10 remains **NOT STARTED – AWAITING INDEPENDENT PHASE 9 REVIEW & EXPLICIT USER APPROVAL**.
+
+### Status reconciliation — 2026-12-17
+
+Phase 9 subsequently received independent approval as **READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS**. Phase 10 M1–M8 shipped and passed the reported frontend and fixture-backed browser checks. The complete authenticated live-browser journey remains outstanding. The Phase 6 AST correction then passed 149 focused unit and 19 isolated PostgreSQL integration tests. See the [current project status](../../PROJECT_STATUS.md), [Phase 6 verification](../../PHASE6_HANDOFF.md) and [Phase 10 implementation record](../PHASE10_IMPLEMENTATION_PLAN.md).
+
+---
+
+### Step 24 — Phase 11 Backend API Completion (`2026-12-17`)
+
+- **Rate Limiting Architecture (`backend/app/security/rate_limit.py`, `backend/app/core/config.py`):**
+  - Implemented `slowapi==0.1.9` + `limits==5.8.0` `MovingWindowRateLimiter` on `MemoryStorage` protected by a dedicated `_RATE_LIMIT_LOCK` (`asyncio.Lock`) so simultaneous request bursts serialize cleanly without race bypasses.
+  - Enforced moving-window limits across `POST /api/v1/auth/register` (`10/minute` IP), `POST /api/v1/auth/login` (`10/minute` IP + `20/5 minutes` SHA-256 normalized email evaluated pre-DB so valid and unknown emails behave identically), `POST /api/v1/auth/refresh` (`30/minute` IP), public `GET /api/v1/health` (`60/minute` IP), elevated pre-auth IP cap (`240/minute`), and authenticated per-user write (`30/minute`) / read (`120/minute`) scopes via `dependencies=[Depends(...)]` (preserving endpoint signatures and SSE `_guard_stream_handoff` teardown order).
+  - Enforced anti-spoofing proxy policy (`RATE_LIMIT_TRUST_PROXY_HEADERS=false` default; when enabled, only trusted peers matching `RATE_LIMIT_TRUSTED_PROXIES` honor right-to-left untrusted `X-Forwarded-For` hops / `X-Real-IP`).
+  - Added pure raw ASGI `RateLimitHeaderMiddleware` (`app/main.py`) so `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` emit uniformly on both JSON responses and SSE `StreamingResponse` frames without buffering.
+- **API Contract, Error Scrubbing, Validation, Health & OpenAPI (`backend/app/schemas/error.py`, `app/main.py`, `app/api/v1/endpoints/*`, `app/services/repository_service.py`):**
+  - Created `create_app()` factory gating `/api/docs`, `/api/redoc`, `/api/openapi.json`, and root `"docs"` link automatically in `ENVIRONMENT=production` unless `EXPOSE_API_DOCS=true`.
+  - Standardized `ErrorResponse` (`detail` + `error_code`), stripped submitted `"input"` values in `RequestValidationError` (`422`) to prevent echoing plaintext passwords/tokens/PATs, sanitized JSON `500` responses while preserving ASGI `raise_app_exceptions=True`, sanitized RAG error mapping (`sanitize_public_error`), and hardened `_sanitize_error_message` for `Bearer`/`ghp_`/`github_pat_`/URL userinfo patterns.
+  - Minimized public `GET /api/v1/health` (`environment="restricted"`, redacted `detail=None`, empty `configuration={}` under default `EXPOSE_DETAILED_HEALTH=false`, compatible with Phase 10 `Foundation.tsx`), added JWT-protected `GET /api/v1/health/details`, kept `/health/ping` zero-I/O, added repository file-path traversal/control-char bounds (`404` ownership before `400`), tightened schema string/offset bounds, fixed `AgentRunDetailResponse` return annotation, and added SSE `text/event-stream` + error OpenAPI schemas.
+- **Documentation & Configuration:** Created [`docs/api/API_REFERENCE_AND_SECURITY.md`](../api/API_REFERENCE_AND_SECURITY.md) and updated `.env.example`, `backend/.env.example`, `deploy/.env.production.example`, `docs/18_USER_MANAGEMENT_AND_AUTH.md`, `docs/DEPLOYMENT.md`, `ARCHITECTURE.md`, `DEVELOPMENT_PLAN.md`, `PROJECT_CONTEXT.md`, `PROJECT_STATUS.md`, and `PHASE11_HANDOFF.md`.
+- **Verification (captured after final code edits):**
+  - **Backend unit tests (`pytest -v -p no:cacheprovider tests/unit`)**: **233 passed in 18.95s** (`0` failed, `0` skipped), including `5/5` in `test_phase11_rate_limit_unit.py` and `4/4` in `test_phase11_api_hardening_unit.py`.
+  - **Isolated PostgreSQL 16 integration (`pytest -v -p no:cacheprovider tests/integration`)**: **62 passed in 130.05s (`0:02:10`)** (`0` failed, `0` skipped) against ephemeral `postgres:16-alpine` (`PostgreSQL 16.16`) `repomind_test` on `127.0.0.1:55432` (role `repomind_test_role`); `alembic current` at `0011_phase9_users (head)`, `alembic check` clean (`No new upgrade operations detected.`). Temporary test container removed cleanly; dev `repomind` untouched.
+- **Status:** **Phase 11 COMPLETE & VERIFIED**; Phase 12 remains **NOT STARTED**.
+
+---
+
+### Step 25 — Phase 11 Remediation: Pre-Body-Parse Auth Gating & Malformed Login Fallback (`2026-12-17`)
+
+- **Root Causes Remediated:**
+  1. `_extract_normalized_email_digest()` returned `None` with no fallback bucket for malformed JSON, non-JSON, non-object JSON, missing/invalid emails, invalid UTF-8, and >64 KiB bodies, allowing malformed/oversized login requests to skip account-equivalent throttling; in addition, FastAPI parsed `await request.json()` prior to running route `Depends(...)`, so syntactically invalid JSON and invalid UTF-8 previously returned `422` before reaching `rate_limit_auth_login()`.
+  2. `get_client_ip()` skipped unparseable `X-Forwarded-For` hops leftwards, risking spoofed IP acceptance if a corrupt hop existed behind a trusted proxy; module-level `asyncio.Lock` bound to a single loop across ASGI test/app lifecycles.
+- **Changes Implemented:**
+  - `backend/app/core/config.py`, `.env.example`, `backend/.env.example`, `deploy/.env.production.example`: Added `rate_limit_auth_malformed_login: str = "5/minute"` (`RATE_LIMIT_AUTH_MALFORMED_LOGIN`) validated via `validate_rate_limit_rule`.
+  - `backend/app/schemas/error.py`, `backend/app/api/v1/endpoints/auth.py`: Added HTTP `413` (`payload_too_large`) error schema mapping and `/auth/login` OpenAPI documentation; removed duplicate route-level `Depends(rate_limit_auth_*)` on `/register`, `/login`, `/refresh`.
+  - `backend/app/security/rate_limit.py`, `backend/app/main.py`: Added bounded body streaming (`MAX_LOGIN_BODY_BYTES = 65536`, `_read_bounded_request_body`, `_replay_receive`), moved `/auth/{register,login,refresh}` rate-limiting inside `RateLimitHeaderMiddleware` **before** FastAPI body parsing, added IP-scoped `auth_login_malformed_ip` fallback alongside `auth_login_ip` (never global; atomic check-all-before-hit under `_get_rate_limit_lock()` `WeakKeyDictionary`), emitted `HTTP 413` + `X-RateLimit-*` immediately on >64 KiB `/login` bodies before bcrypt execution, canonicalized `peer_addr`, and halted `X-Forwarded-For` parsing on corrupt hops.
+  - Regression tests added in `backend/tests/unit/test_phase11_rate_limit_unit.py`, `backend/tests/unit/test_phase11_api_hardening_unit.py` (including real unbuffered ASGI stream check invoking `main.app(scope, receive, send)`), and `backend/tests/integration/test_phase11_api_hardening_integration.py` (`test_pg_malformed_and_oversized_login_fallback_isolation`).
+  - Documented updates in [`docs/api/API_REFERENCE_AND_SECURITY.md`](../api/API_REFERENCE_AND_SECURITY.md) and preserved complete verbatim execution logs in [`docs/verification/PHASE11_REMEDIATION_VERIFICATION.md`](../verification/PHASE11_REMEDIATION_VERIFICATION.md).
+- **Post-Fix Verification Results:**
+  - Focused Phase 11 unit suite: **11 passed in 5.62s** (`ExitCode: 0`)
+  - Full backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **235 passed in 51.11s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Focused Phase 11 & Phase 9 isolated PG 16 integration suite (`repomind_test` on `127.0.0.1:55432`): **6 passed in 15.26s** (`ExitCode: 0`)
+  - Full sequential isolated PG 16 integration suite (`pytest -v -p no:cacheprovider tests/integration`): **63 passed in 158.08s (`0:02:38`)** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 Alembic check (`upgrade head`, `current`, `check`): **`0011_phase9_users (head)`**, `No new upgrade operations detected.` (`ExitCode: 0`)
+  - Ephemeral PG containers removed (`docker ps -a` verified clean); `repomind-postgres-1` (`5432`) dev database untouched. Phase 10 frontend files untouched.
+
+---
+
+### Step 26 — Phase 11 Remediation 2: Two-Stage Login Admission, Body Timeout & Explicit Disconnect (`2026-12-17`)
+
+- **Root Causes Remediated:**
+  1. `RateLimitHeaderMiddleware.__call__()` previously called `_read_bounded_request_body()` before evaluating `auth_login_ip`, allowing a slow-sending client to occupy request resources before IP admission ran.
+  2. `_read_bounded_request_body()` had no wall-clock read timeout (`asyncio.timeout`) and broke cleanly to empty `b""` on `http.disconnect`, causing disconnected requests to continue into Stage B and FastAPI as empty-body login attempts.
+- **Changes Implemented:**
+  - `backend/app/core/config.py`, `.env.example`, `backend/.env.example`, `deploy/.env.production.example`: Added validated `login_body_read_timeout_seconds: float = 10.0` (`LOGIN_BODY_READ_TIMEOUT_SECONDS`, finite `0 < v <= 120`).
+  - `backend/app/schemas/error.py`, `backend/app/api/v1/endpoints/auth.py`: Added HTTP `408` (`request_timeout`) error schema mapping and OpenAPI response on `POST /api/v1/auth/login`.
+  - `backend/app/security/rate_limit.py`: Split login admission cleanly into `enforce_login_ip_admission()` (Stage A, `auth_login_ip` before body read) and `enforce_login_post_body_rate_limit()` (Stage B, `auth_login_account` or `auth_login_malformed_ip` only—never double-consuming `auth_login_ip`), added `_select_tighter_headers()` to merge Stage A and Stage B headers without overwriting tighter limits, and retained `include_ip=True` atomic multi-bucket evaluation for direct callers.
+  - `backend/app/main.py`: Reordered `RateLimitHeaderMiddleware.__call__()` to run Stage A IP admission before reading body, upgraded `_read_bounded_request_body()` with `asyncio.timeout(timeout_seconds)` (zero child tasks spawned) returning typed `_BodyReadResult` (`ok` / `oversized` / `timeout` / `disconnected`), stopped disconnected requests immediately before Stage B/FastAPI, and returned HTTP `408` (`request_timeout`) with Stage A headers on slow uploads.
+  - Added deterministic raw-ASGI, timeout, disconnect, chunked, anti-double-consumption, and PostgreSQL 16 integration regression coverage in `backend/tests/unit/test_phase11_rate_limit_unit.py` (`test_two_stage_login_ip_admission_timeout_disconnect_and_chunked_streaming`), `backend/tests/unit/test_phase11_api_hardening_unit.py`, and `backend/tests/integration/test_phase11_api_hardening_integration.py` (`test_pg_two_stage_login_timeout_disconnect_chunked_and_quota`).
+- **Post-Fix Verification Results (`docs/verification/PHASE11_REMEDIATION_VERIFICATION.md`):**
+  - Focused Phase 11 unit suite: **12 passed in 6.32s** (`ExitCode: 0`)
+  - Full backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **236 passed in 28.42s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Focused Phase 11 & Phase 9 isolated PG 16 integration suite (`repomind_test` on `127.0.0.1:55432`): **7 passed in 15.40s** (`ExitCode: 0`)
+  - Full sequential isolated PG 16 integration suite (`pytest -v -p no:cacheprovider tests/integration`): **64 passed in 161.63s (`0:02:41`)** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 Alembic check (`current`, `check`): **`0011_phase9_users (head)`**, `No new upgrade operations detected.` (`ExitCode: 0`)
+  - Ephemeral container `repomind_pg16_phase11_test` removed cleanly (`docker ps -a` verified); `repomind-postgres-1` (`5432`) and Phase 10 frontend files untouched.
+
+
+---
+
+### Step 27 — Phase 12: Comprehensive Testing, Security QA & Automated Playwright E2E (`2026-12-17`)
+
+- **Scope:** Implemented Phase 12 verification suites and automated real-stack browser E2E testing without starting Phase 13 Compose deployment or modifying Phase 6–11 runtime application behavior.
+- **Files Added / Updated:**
+  - `backend/tests/unit/test_phase12_security_qa_unit.py`: Added 3 comprehensive unit security matrices covering SSRF URLs/IP ranges/DNS rebinding/redirects, authentication bypass/token-confusion/inactive-user checks across 18 protected endpoints, path/`path_prefix` traversal, GitHub token header/body smuggling without secret echoes, and RAG + Comparison prompt delimiter escaping.
+  - `backend/tests/integration/test_phase12_e2e_and_security_qa_integration.py`: Added 2 isolated PostgreSQL 16 integration tests executing the full `register -> connect -> analyze -> embeddings -> retrieve/ask/stream SSE -> history -> dependency-graph -> architecture agent -> connect repo 2 -> comparison w/ [A:...] and [B:...] citations -> repo deletion snapshot survival & Chroma cleanup` flow alongside live SSRF, DNS-rebinding, cross-user IDOR (`404` before `409`/`400`), traversal, and `422` secret-scrubbing probes.
+  - `backend/scripts/phase12_e2e_server.py`: Isolated loopback FastAPI (`127.0.0.1:8009`, `workers=1`) runner validating `TEST_DATABASE_URL` via `require_test_database_url()`, applying `alembic upgrade head`, serving a loopback fake Ollama `/api/tags` + `/api/chat` endpoint, and shimming `github.com` DNS + `GitHubClient` for deterministic `e2e-org/py-service` and `e2e-org/ts-web` fixtures.
+  - `frontend/package.json` (`@playwright/test@1.66.0` devDependency + `test:e2e`), `frontend/package-lock.json`, `frontend/vitest.config.ts` (exclude `e2e/**`), `frontend/playwright.config.ts` (system Chrome headless + temp `outputDir`), `frontend/e2e/static-proxy.mjs`, `frontend/e2e/global-setup.mjs`, `frontend/e2e/global-teardown.mjs`, and `frontend/e2e/phase12-e2e.spec.ts` (complete 10-step real-stack user journey with zero browser API mocking).
+  - Updated `docs/verification/PHASE12_QA_VERIFICATION.md`, `PHASE12_HANDOFF.md`, `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, and `docs/development/DEVELOPMENT_LOG.md`.
+- **Verification Results (executed sequentially after all code/harness edits):**
+  - Backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **239 passed in 28.83s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 integration suite (`pytest -v -p no:cacheprovider tests/integration` against ephemeral `repomind_test` on `127.0.0.1:55432`): **66 passed in 173.27s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 Alembic checks (`alembic current`, `alembic check`): **`0011_phase9_users (head)`**, `No new upgrade operations detected.` (`ExitCode: 0`)
+  - Frontend Vitest (`npm test`): **57 passed across 11 files in 10.73s** (`ExitCode: 0`)
+  - Frontend ESLint (`npm run lint`): **0 errors** (`ExitCode: 0`)
+  - Frontend build (`npm run build`): **built in 28.90s** (`ExitCode: 0`)
+  - Playwright E2E (`npm run test:e2e`): **1 passed (`41.6s` total, `28.7s` browser test)** (`ExitCode: 0`)
+  - Ephemeral containers removed (`docker ps -a` verified clean); development `repomind-postgres-1` (`5432`) untouched.
+- **Status:** **Phase 12 COMPLETE & VERIFIED**; Phase 13 Compose startup gate and Phase 14 remain awaiting explicit authorization.
+
+
+---
+
+### Step 28 — Phase 12 Independent Audit Remediation: Docker Ownership, DNS Connection Pinning, Complete Auth Coverage & DB Isolation (`2026-12-18`)
+
+- **Trigger:** Independent Phase 12 audit returned `NOT READY — BLOCKERS REMAIN` identifying: (1) unsafe fixed `docker rm -f repomind_pg16_phase12_e2e`, (2) HTTPX DNS validation-to-connection rebinding gap, (3) partial auth-route matrix (`18/32` endpoints), (4) global E2E fixed ports/state file collisions, and (5) overly narrow `TEST_DATABASE_URL` `_test` check.
+- **Changes Implemented:**
+  - `frontend/e2e/dockerLifecycle.mjs`, `frontend/e2e/global-setup.mjs`, `frontend/e2e/global-teardown.mjs`, `frontend/e2e/static-proxy.mjs`, `frontend/playwright.config.ts`, `frontend/e2e/phase12-e2e.spec.ts`, `frontend/vitest.config.ts`, `frontend/package.json`, `backend/scripts/phase12_e2e_server.py`: Implemented per-run unique `runId`, unique `repomind_pg16_p12_<runId>` labeled container created via `docker create` with exact 64-char ID persistence, `docker inspect` ownership check prior to `docker rm`, OS kernel ephemeral port allocation (failing clearly on occupied overrides), unique state files, `X-RepoMind-E2E-Run-Id` verification, idempotent/failure-diagnostic teardown, `testMatch: /.*\.spec\.ts/`, `testTimeout: 15000`, and `frontend/e2e/dockerLifecycle.test.mjs` (`4` Node lifecycle/collision tests).
+  - `backend/app/security/url_validator.py` & `backend/app/github/client.py`: Added `resolve_and_verify_host()`, `validate_outbound_url_structure()`, `validate_outbound_url_and_resolve()`, `validate_redirect_url_and_resolve()`, `_PINNED_DNS_CONTEXT`, `SSRFBoundNetworkBackend` (`httpcore.AsyncNetworkBackend`), and `SSRFPinnedHTTPTransport` (`verify=True`, `trust_env=False`). Every request hop resolves DNS once, checks all IPs, pins verified IPv4/IPv6 literals onto `connect_tcp`, preserves TLS SNI/X.509 cert verification + HTTP `Host`, disables HTTPX auto-redirects (`follow_redirects=False`), validates every redirect manually, and strips cross-host `Authorization` directly via `httpx.Request`.
+  - `backend/tests/unit/test_phase12_security_qa_unit.py`: Expanded `test_phase12_auth_bypass_token_confusion_and_inactive_user_matrix` to verify all `32` protected `/api/v1` routes dynamically against `main.app.routes` (adding wrong-`aud` `401` coverage), plus `test_phase12_dns_connection_pinning_and_redirect_ssrf`, `test_phase12_real_tls_sni_and_hostname_verification` (`socket.socketpair()` + OpenSSL), and `test_phase12_test_database_isolation_guards`.
+  - `backend/app/core/config.py`, `backend/tests/integration/conftest.py`, `backend/scripts/phase12_e2e_server.py`: Hardened `require_test_database_url()` to enforce `ENVIRONMENT=testing`, permitted test host allowlist, loopback alias canonicalization, non-default DB roles/names, `.env` dev target comparison, live `SELECT current_database(), current_user` checks before migrations, and synchronous `ALEMBIC_DATABASE_URL` parity.
+  - Updated `docs/verification/PHASE12_QA_VERIFICATION.md`, `PHASE12_HANDOFF.md`, `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, and `docs/development/DEVELOPMENT_LOG.md`.
+- **Verification Results (executed sequentially after all code/test edits):**
+  - Focused Phase 12 & SSRF unit subset (`pytest -v -p no:cacheprovider tests/unit/test_phase12_security_qa_unit.py tests/unit/test_url_validator.py tests/unit/test_security_audit.py tests/unit/test_github_client.py`): **35 passed in 13.43s** (`ExitCode: 0`)
+  - Complete backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **242 passed in 30.41s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Complete PG 16 integration suite (`pytest -v -p no:cacheprovider tests/integration` against ephemeral `repomind_test` on `127.0.0.1:55432`): **66 passed in 181.67s (`0:03:01`)** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 Alembic checks (`alembic current`, `alembic check`): **`0011_phase9_users (head)`**, `No new upgrade operations detected.` (`ExitCode: 0`)
+  - Frontend test suite (`npm test` -> `vitest run && node --test e2e/dockerLifecycle.test.mjs`): **57 Vitest passed (`11.15s`) + 4 lifecycle passed (`207.9ms`)** (`ExitCode: 0`)
+  - Frontend ESLint (`npm run lint`): **0 errors** (`ExitCode: 0`)
+  - Frontend build (`npm run build`): **built in 30.04s** (`ExitCode: 0`)
+  - Playwright real-stack E2E (`npm run test:e2e`): **1 passed (`42.6s` total, `29.2s` test)** with legacy sentinel `repomind_pg16_phase12_e2e` verified intact (`SENTINEL_INTACT`, exit `0`); final `docker ps -a` clean; dev `repomind-postgres-1` (`5432`) untouched.
+- **Status:** **Phase 12 Audit Remediation Implemented & Verified — Awaiting Next Independent Re-Audit** (Phases 13–14 remain unstarted).
+
+---
+
+### Step 29 — Phase 12 Second Independent Audit Remediation: Git CLI DNS Pinning, Exclusive E2E Locks, Live PG Identity & Authoritative Port Binding (`2026-12-18`)
+
+- **Trigger:** Second independent Phase 12 Workspace audit returned `NOT READY — BLOCKERS REMAIN` identifying 1 HIGH and 3 MEDIUM findings: (1) Git CLI fallback delegating DNS lookups without pinning, (2) reused `REPOMIND_E2E_RUN_ID` or pre-existing `REPOMIND_E2E_STATE_FILE` collision risk, (3) `phase12_e2e_server.py` checking URL shape without querying live PG `current_database()`/`current_user` before `alembic upgrade head`, and (4) check-then-release `allocateLoopbackPort()` TOCTOU race.
+- **Changes Implemented:**
+  - `backend/app/github/git_service.py` & `backend/app/services/repository_service.py`: Added `PinnedGitConnectProxy` (loopback HTTP `CONNECT` tunnel authenticated with ephemeral credentials, accepting only `CONNECT <allowed_host>:443` and dialing validated IP literals from a single `resolve_and_verify_host(..., 443)` resolution with zero second DNS lookup; stripping inherited proxy/`GIT_CONFIG*`/`GIT_SSH*` env vars and setting `NO_PROXY=""`, `GIT_CONFIG_NOSYSTEM=1`, `http.proxyAuthMethod=basic`, `http.sslVerify=true`, `http.followRedirects=false`; redacting proxy credentials in `_sanitize_text()`); updated `RepositoryService` `except GitCloneError:` block to roll back partial `RepositoryFile` rows and file/commit metadata before setting `status="error"`.
+  - `backend/app/core/config.py`, `backend/tests/integration/conftest.py`, `backend/scripts/phase12_e2e_server.py`: Extracted shared `verify_live_test_database_identity()` verifying `TEST_DATABASE_URL`/`ALEMBIC_DATABASE_URL` parity, live SQL `SELECT current_database(), current_user`, role/DB allowlists, and dev DB exclusion before migrations in both `conftest.py` and `prepare_isolated_e2e_database()`. Added `_bind_loopback_socket()` (using Windows `SO_EXCLUSIVEADDRUSE` and exit code `98` on `EADDRINUSE`) passed directly into `uvicorn.Server(config).run(sockets=[bind_sock])` alongside atomic `E2E_BACKEND_PORT_FILE` emission.
+  - `frontend/e2e/dockerLifecycle.mjs`, `frontend/e2e/static-proxy.mjs`, `frontend/e2e/dockerLifecycle.test.mjs`: Added exclusive `{ flag: 'wx' }` claiming of `repomind-p12-run-<runId>.lock` and `stateFilePath` keyed by `ownerInstanceId` (rejecting active/reused `runId` or existing state files without mutating foreign resources), serialized concurrent `teardownE2ERun()` calls with `.teardown.lock`, removed `allocateLoopbackPort()`, switched Docker PG (`-p 127.0.0.1:${explicit ?? 0}:5432` -> `docker port`), `static-proxy.mjs` (`server.listen(0, '127.0.0.1')`, exit `98` on `EADDRINUSE`, atomic `E2E_PROXY_PORT_FILE`), and Uvicorn to authoritative binding with bounded dynamic retry and fail-closed explicit port errors, and expanded `dockerLifecycle.test.mjs` to `6` tests.
+  - `backend/tests/unit/test_phase12_security_qa_unit.py` & `backend/tests/integration/test_phase12_e2e_and_security_qa_integration.py`: Added real local OpenSSL TLS Git Smart-HTTP `git clone` DNS-rebinding trap, SAN mismatch, redirect rejection, `CONNECT` SSRF, secret redaction, `prepare_isolated_e2e_database` live SQL identity, and REST-to-Git pinned-proxy fallback + partial-batch PG rollback regression tests.
+  - Updated `docs/verification/PHASE12_QA_VERIFICATION.md`, `PHASE12_HANDOFF.md`, `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, and `docs/development/DEVELOPMENT_LOG.md`.
+- **Verification Results (executed sequentially after all final edits):**
+  - Focused SSRF, Git Proxy, DB & Security unit subset: **37 passed in 15.27s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Complete backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **244 passed in 28.67s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Complete sequential PG 16 integration suite (`pytest -v -p no:cacheprovider tests/integration` against ephemeral `repomind_pg16_verify_327e6df2` `127.0.0.1:32773/repomind_test` as `repomind_test_role`): **67 passed in 133.19s (`0:02:13`)** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 Alembic checks (`alembic upgrade head`, `current`, `check`): **`0011_phase9_users (head)`**, `No new upgrade operations detected.` (`ExitCode: 0`)
+  - Frontend test suite (`npm test` -> `vitest run && node --test e2e/dockerLifecycle.test.mjs`): **57 Vitest passed (`8.94s`) + 6 Node lifecycle passed (`441.15ms`)** (`ExitCode: 0`)
+  - Frontend ESLint (`npm run lint`) & Vite/TS build (`npm run build`): **0 errors**, built in **18.90s** (`ExitCode: 0`)
+  - Playwright real-stack E2E (`npm run test:e2e`): **1 passed (`32.9s` total, `23.4s` browser test)** with legacy sentinel container `repomind_pg16_phase12_e2e` verified intact (`True`); final `docker ps -a` clean; dev `repomind-postgres-1` (`5432`) untouched.
+- **Status:** **Phase 12 Audit Remediations (Rounds 1 & 2) Implemented & Verified — Awaiting Independent Re-Audit** (Phases 13–14 remain unstarted).
+
+---
+
+### Step 30 — Phase 12 Third Independent Audit Focused Remediation: Git TLS Env Isolation, Generic Fallback Rollback & PG Role Privilege Verification (`2026-12-19`)
+
+- **Trigger:** Third independent Phase 12 Workspace audit identified 1 HIGH and 2 MEDIUM remaining defects: (1) `GIT_SSL_NO_VERIFY=1` inherited by child Git process (compounded by `GitPython`'s `os.environ.copy()` overlay re-adding popped keys), (2) non-`GitCloneError` failures after committed fallback batches leaving partial `RepositoryFile` rows, counters, and commit metadata, and (3) `verify_live_test_database_identity()` checking role names without inspecting `pg_catalog.pg_roles` privilege attributes.
+- **Changes Implemented:**
+  - `backend/app/github/git_service.py`: Updated `_create_ephemeral_git_env()` to remove `GIT_SSL_NO_VERIFY`, `GIT_PROXY_SSL_NO_VERIFY`, `GIT_SSL_BACKEND`, `GIT_ALLOW_PROTOCOL`, `GIT_ASKPASS`, `SSH_ASKPASS`, and `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` case-insensitively while preserving `http.sslVerify=true`, and updated `clone_and_iter_batches()` to invoke `subprocess.run(..., env=env, stdin=subprocess.DEVNULL, shell=False)` directly on unmocked clones (preserving mocked `git.Repo.clone_from` test compatibility) so `GitPython` cannot merge blocked `os.environ` keys back into the child environment.
+  - `backend/app/services/repository_service.py`: Extracted `_cleanup_failed_git_fallback_state()` shared across `except GitCloneError`, the inner fallback generic `except Exception`, and the outer `_run_ingestion_job()` `except Exception` (when `git_fallback_started=True`) to roll back uncommitted DB state, delete `RepositoryFile` records strictly for `repo_id`, reset `total_files=0`, `processed_files=0`, `last_commit_sha=None`, `last_commit_message=None`, and `default_branch`, commit `status="error"`, and leave unrelated repositories untouched.
+  - `backend/app/core/config.py`: Extended `verify_live_test_database_identity()` to inspect `pg_catalog.pg_roles` (`rolsuper`, `rolcreatedb`, `rolcreaterole`, `rolbypassrls`, `rolreplication`) and inherited elevated/server-role memberships (`pg_execute_server_program`, `pg_read_server_files`, `pg_write_server_files`, `pg_signal_backend`, `pg_read_all_data`, `pg_write_all_data`), failing closed on any elevated, missing, or non-bool privilege check before Alembic migrations execute.
+  - `backend/tests/unit/test_phase12_security_qa_unit.py` & `backend/tests/integration/test_phase12_e2e_and_security_qa_integration.py`: Extended the wrong-SAN TLS test to set `GIT_SSL_NO_VERIFY=1` + `GIT_CONFIG_COUNT=1` (`http.sslVerify=false`), assert `GitCloneError`, verify `http_requests_received == []`, and restore env cleanly; expanded `test_phase12_e2e_prepare_database_live_identity_guards` across normal, superuser, custom elevated (`CREATEROLE`/`BYPASSRLS`/`REPLICATION`/membership), `CREATEDB`, and failed-lookup cases; added `test_phase12_git_fallback_non_gitclone_error_after_committed_batch_rollback` testing real REST-to-Git Batch 1 commit -> Batch 2 non-`GitCloneError` + post-fallback failure + unrelated repo preservation on PostgreSQL 16.
+  - Updated `docs/verification/PHASE12_QA_VERIFICATION.md`, `PHASE12_HANDOFF.md`, `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, and `docs/development/DEVELOPMENT_LOG.md` (zero frontend files modified).
+- **Verification Results (executed sequentially after all final edits):**
+  - Focused SSRF, Git TLS, DB privilege & security unit subset: **37 passed in 10.44s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Complete backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **244 passed in 23.29s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Isolated PG 16 live role privilege probe (`repomind_pg16_focus_dd4dd0ad` on `127.0.0.1:32768`): **`LIVE_PG_PRIV_CHECK_OK=True`** (`repomind_test_role` passed; `qa_custom_createdb` `CREATEDB` & `pgadmin` superuser rejected)
+  - Isolated PG 16 Alembic checks (`upgrade head`, `current`, `check`): **`0011_phase9_users (head)`**, `No new upgrade operations detected.` (`ExitCode: 0`)
+  - Focused repository & fallback rollback PG 16 suite: **19 passed in 30.21s** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Complete sequential PG 16 integration suite (`pytest -v -p no:cacheprovider tests/integration`): **68 passed in 140.36s (`0:02:20`)** (`0` failed, `0` skipped, `ExitCode: 0`)
+  - Ephemeral PG container `cb60fad6f0ee` removed (`docker ps -a` verified clean); `repomind-postgres-1` dev database and frontend files untouched (frontend suite not re-run since no frontend files changed).
+- **Status:** **Phase 12 Audit Remediations (Rounds 1–3) Implemented & Verified — Awaiting Independent Re-Audit** (Phase 14 remains unstarted).
+
+---
+
+### Step 31 — Phase 13: Docker & Deployment Hardening and Compose Runtime Gate Verification (`2026-12-19`)
+
+- **Objective:** Verify and harden RepoMind's multi-stage containerization, Compose orchestration, Nginx reverse proxy, persistent volumes, and production deployment documentation, then execute the mandatory local `--profile local-ollama` Compose startup and runtime verification gate without touching Phase 14 (CI/CD).
+- **Files Created:**
+  - `backend/tests/unit/test_phase13_deployment_artifacts.py`: Static & Settings-validation unit tests checking `docker-compose.yml` loopback port bindings, private `data` network isolation for PostgreSQL and Ollama, log rotation, named volumes, `HF_HOME` + `EMBEDDING_CACHE_DIR` cache wiring, `backend/Dockerfile` non-root `repomind` user + dynamic `PORT` healthcheck, `backend/docker-entrypoint.sh` `--workers 1`, `frontend/nginx.conf` SSE anti-buffering + `/assets/` security headers, `.dockerignore` exclusions, and `deploy/.env.production.example` validation.
+  - `docs/verification/PHASE13_DEPLOYMENT_VERIFICATION.md`: Recorded Phase 13 container hardening and observed Compose runtime gate evidence.
+- **Files Modified:**
+  - `backend/Dockerfile`: Added `EMBEDDING_CACHE_DIR=/var/cache/repomind/models` and `HF_HOME=/var/cache/repomind/models/hf`; updated `HEALTHCHECK` to probe `127.0.0.1` over `os.environ.get('PORT') or os.environ.get('BACKEND_PORT', '8000')` (`/api/v1/health/ping`, `timeout=5`) so managed platforms setting `PORT` pass container health checks cleanly.
+  - `frontend/nginx.conf`: Repeated `X-Frame-Options "SAMEORIGIN"`, `X-Content-Type-Options "nosniff"`, and `Referrer-Policy "strict-origin-when-cross-origin"` inside `location /assets/` (alongside `Cache-Control "public, max-age=31536000, immutable"`) because Nginx's `add_header` directive inside a location block overrides server-level headers.
+  - `docker-compose.yml`: Added `HF_HOME: /var/cache/repomind/models/hf` to `backend.environment` so HuggingFace tokenizer/model artifacts stay inside the persistent `repomind_embedding_cache` volume.
+  - `docs/DEPLOYMENT.md`, `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, `docs/development/DEVELOPMENT_LOG.md`: Updated deployment notes (`HF_HOME`, dynamic `PORT` container healthcheck, `/assets/` headers) and marked Phase 13 completed/verified.
+- **Technical Explanation & Execution Flow:** Multi-stage Docker builds isolate compilation toolchains (`gcc`, `libpq-dev`, Node 20) from runtime images (`python:3.11-slim` with `uid=10001`, `nginx:alpine`). `docker compose --profile local-ollama up --build -d` starts `postgres` on private network `data` and `ollama` behind an explicit loopback-free service boundary; `backend` waits for healthy PostgreSQL, executes `alembic upgrade head` in `docker-entrypoint.sh`, and starts one Uvicorn worker (`--workers 1`); `frontend` builds the React SPA and proxies `/api/*` with `proxy_buffering off` and `X-Accel-Buffering no` for SSE streams.
+- **Commands Executed & Observed Verification Results:**
+  - `docker compose config --quiet` -> Exit `0`.
+  - `docker compose --profile local-ollama up --build -d`: Built `repomind-backend:latest` and `repomind-frontend:latest`; `repomind-postgres-1` (`127.0.0.1:5432`), `repomind-backend-1` (`127.0.0.1:8000`), `repomind-frontend-1` (`127.0.0.1:8080`), and `repomind-ollama-1` (`11434/tcp`, `ollama=:0` unexposed on host) reached `(healthy)`; `repomind-ollama-pull-1` exited `0` (`ollama-pull-1 | success`) and `docker compose exec -T ollama ollama list` confirmed `qwen2.5:3b` (`357c53fb659c`, `1.9 GB`).
+  - `docker compose exec -T backend id` & `alembic current` -> `uid=10001(repomind) gid=10001(repomind) groups=10001(repomind)` and `0011_phase9_users (head)`; write/unlink checks succeeded on `/var/lib/repomind/chroma`, `/var/cache/repomind/models`, and `/var/cache/repomind/models/hf`.
+  - Live HTTP/Nginx/Auth probe across `http://localhost:8080`: `GET /` and `GET /assets/*.js` returned `200` with `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and no `Server` version leak; public `GET /api/v1/health` returned redacted `200` (`"status": "ok"`, `"environment": "restricted"`, `database: connected`, `ollama: connected`); `GET /api/v1/health/ping` returned `{"ping": "pong", "version": "0.1.0"}`; ephemeral `/api/v1/auth/register` -> `/api/v1/auth/me` -> `/api/v1/health/details` confirmed `PostgreSQL 16.16 reachable` and `Configured model 'qwen2.5:3b' available`, followed by clean database deletion of probe user `4aca2242-83e5-45f3-b00b-31d8177baaca`.
+  - Restart persistence check (`docker compose --profile local-ollama stop` -> `docker compose --profile local-ollama up --build -d` -> `GET /api/v1/health` -> graceful `docker compose --profile local-ollama stop`): all 5 services recovered cleanly without losing named volumes (`repomind_postgres_data`, `repomind_chroma_data`, `repomind_embedding_cache`, `repomind_ollama_data`) and exited cleanly on stop.
+  - Full backend unit suite (`Push-Location backend; .\venv\Scripts\python.exe -m pytest -v -p no:cacheprovider tests/unit`): **`247 passed in 34.25s`** (`0` failed, `0` skipped; includes 3 tests in `test_phase13_deployment_artifacts.py`).
+- **Issues Encountered & Resolutions:**
+  - Initial `task-6975` Compose wait loop timed out while `ollama-pull` (`5ee4f07cdb9b`) stalled at `71%`; the subsequent run resumed the partial pull inside `repomind_ollama_data` to completion (`exited|0`).
+  - Windows `powershell` `Add-Content`/`Tee-Object` writes UTF-16LE and `Docker Desktop.exe` launched from inside a terminating sub-shell stops containers abruptly; avoided both by using `[System.IO.File]` UTF-8 logging and graceful `docker compose --profile local-ollama stop`.
+  - First probe check asserted `ping.json()["status"]` instead of `{"ping": "pong"}` returned by `/api/v1/health/ping`; updated the scratch probe and verified all live HTTP/Nginx/Ollama/restart checks cleanly.
+- **Current Status:** **Completed** (Phase 13 runtime gate verified; Phase 14 Not Started).
+- **Next Step:** Await explicit user authorization to begin Phase 14 (CI/CD & Final Production Check) or address any Phase 12/13 review feedback.
+
+---
+
+### Step 32 — Phase 13 Independent Audit Remediation: Consistent `OLLAMA_BASE_URL` Passing in Docker Compose (`2026-12-19`)
+
+- **Objective:** Resolve the Medium-severity Phase 13 independent audit finding where `docker-compose.yml` mapped `OLLAMA_BASE_URL: ${COMPOSE_OLLAMA_BASE_URL:-http://ollama:11434}`, causing `deploy/.env.production.example`'s `OLLAMA_BASE_URL` to be silently overwritten by `http://ollama:11434` in Compose deployments.
+- **Files Modified:**
+  - `docker-compose.yml`: Updated `backend.environment.OLLAMA_BASE_URL` to `${COMPOSE_OLLAMA_BASE_URL:-${OLLAMA_BASE_URL:-http://ollama:11434}}` so explicit `COMPOSE_OLLAMA_BASE_URL` still wins (`.env.example` native `localhost` vs container `ollama` split and host-Ollama overrides), `OLLAMA_BASE_URL` is honored directly when `COMPOSE_OLLAMA_BASE_URL` is unset (`deploy/.env.production.example`), and `http://ollama:11434` remains the fallback when neither variable is defined.
+  - `deploy/.env.production.example`: Documented that `OLLAMA_BASE_URL` is honored directly by both backend `Settings` and `docker-compose.yml`.
+  - `docs/DEPLOYMENT.md`: Updated production VM and non-profile host/remote instructions to specify `OLLAMA_BASE_URL` (retaining `COMPOSE_OLLAMA_BASE_URL` guidance for native-vs-Compose dual setups and older `.env` files).
+  - `backend/tests/unit/test_phase13_deployment_artifacts.py`: Added `test_compose_honors_production_and_local_ollama_urls` running `docker compose --env-file ... config` against `deploy/.env.production.example`, custom production `OLLAMA_BASE_URL`, `.env.example` (`--profile local-ollama`), `COMPOSE_OLLAMA_BASE_URL` override, and empty/default fallback.
+  - `docs/verification/PHASE13_DEPLOYMENT_VERIFICATION.md` & `docs/development/DEVELOPMENT_LOG.md`: Recorded the remediation and configuration verification evidence.
+- **Verification Results:**
+  - `docker compose config --quiet` -> Exit `0`.
+  - `docker compose --env-file deploy/.env.production.example config` -> `backend.environment.OLLAMA_BASE_URL` resolved to `https://ollama.internal.example.com`.
+  - `.\venv\Scripts\python.exe -m pytest -v -p no:cacheprovider tests/unit/test_phase13_deployment_artifacts.py` -> **4 passed in 1.34s**.
+- **Current Status:** **Completed** (Phase 14 Not Started).
+- **Next Step:** Await explicit user authorization to begin Phase 14 or re-audit review.
+
+---
+
+### Step 33 — Phase 14: CI/CD Workflows & Final Production Check (`2026-12-19`)
+
+- **Objective:** Implement least-privilege GitHub Actions CI/CD workflows (backend unit + isolated PostgreSQL 16 integration, frontend checks/build, Docker Compose/image build validation), make Compose clean-checkout compatible without `.env`, perform full end-to-end verification and secret/release hygiene audit, and publish `docs/verification/FINAL_PRODUCTION_READINESS_REPORT.md` without altering application architecture or touching dev data/volumes.
+- **Files Created:**
+  - `.github/workflows/backend-tests.yml`: Automates CPU PyTorch dependency installation (`requirements.txt`), backend unit tests (`pytest tests/unit` w/ ephemeral masked `SECRET_KEY`/`GITHUB_TOKEN_ENCRYPTION_KEY`/`DATABASE_URL*` and JUnit XML summary), and sequential integration tests against an isolated `postgres:16-alpine` service container with non-superuser `repomind_test_role` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`), extensions, and `alembic upgrade head`/`current`/`check`.
+  - `.github/workflows/frontend-build.yml`: Automates Node `20` `npm ci --no-audit --no-fund`, `npm test` (`vitest run && node --test e2e/dockerLifecycle.test.mjs`), `npm run lint`, `npx tsc -b --noEmit`, `npm run build`, and `frontend/dist` artifact upload (zero auto-deploy).
+  - `.github/workflows/docker-build.yml`: Automates Docker Buildx setup, Compose validation across `.env.example --profile local-ollama` and `deploy/.env.production.example` (`OLLAMA_BASE_URL == https://ollama.internal.example.com`, loopback-only ports, no `ollama` exposed), multi-stage `backend`/`frontend` builds (`push: false`), and image `USER repomind` + `HEALTHCHECK` metadata checks.
+  - `backend/tests/unit/test_phase14_ci_and_release_hygiene.py`: Validates workflow YAML schemas, `permissions: contents: read`, absence of `push: true` or `${{ secrets.* }}`, lockfile/role isolation commands, and Git `.env`/secret tracking hygiene.
+  - `docs/verification/FINAL_PRODUCTION_READINESS_REPORT.md`: Complete 15-section production readiness assessment distinguishing freshly observed Phase 14 real-service results, mocked offline tests, and historical records.
+- **Files Modified:**
+  - `docker-compose.yml`: Updated `services.backend.env_file` from `.env` to `{ path: .env, required: false }` after clean-checkout testing reproduced missing-`.env` failures in CI when `.env` is excluded by `.gitignore`.
+  - `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, `docs/development/DEVELOPMENT_LOG.md`: Recorded Phase 14 implementation, CI/CD details, and verification evidence (noting Phase 14 awaits independent audit).
+- **Executed Verification Results:**
+  - Backend unit suite (`pytest -v -p no:cacheprovider tests/unit`): **`250 passed in 25.50s`** (`0` failed, `0` skipped).
+  - Isolated PG 16 integration suite (`repomind_pg16_p14_bc6752d1` on `127.0.0.1:32770`, `repomind_test|repomind_test_role`, `alembic upgrade head`/`current`/`check` clean at `0011_phase9_users`): **`68 passed in 132.35s`** (`0` failed, `0` skipped); temporary container removed afterward.
+  - Frontend (`npm test`, `npm run lint`, `npx tsc -b --noEmit`, `npm run build`, `npm run test:e2e`): **`57` Vitest (`10.93s`) + `6` Docker lifecycle (`437.05ms`)**, ESLint `0`, `tsc` `0`, Vite build `20.03s`, and Playwright E2E **`1 passed in 31.5s`** (`22.5s` browser test).
+  - Docker validation & live Ollama check: Clean-checkout Compose (`required: false`) `0`, `.env.example` `0`, `deploy/.env.production.example` `OLLAMA_BASE_URL: https://ollama.internal.example.com`, `docker compose --profile local-ollama build` `0` (`repomind` uid 10001 + `HEALTHCHECK`), live Compose stack (`COMPOSE_OLLAMA_BASE_URL=http://ollama:11434`) healthy + real `OllamaLlmClient(num_predict=12).acomplete` returned `{"model": "qwen2.5:3b", "content": "OK", "completion_tokens": 2}`, all 4 named volumes intact across graceful `stop`.
+  - Release security scan: `BAD_TRACKED_FILES=[]`, `GIT_CHECK_IGNORE_OK=True`, `SECRET_SCAN_HITS=[]`, `SECURITY_HYGIENE_OK=True`.
+- **Issues & Resolutions:**
+  - Clean-checkout `docker compose config` failed initially when `env_file: .env` required an untracked `.env`; fixed with `env_file: [{ path: .env, required: false }]`.
+  - CI `unit-tests` job needed explicit synthetic `DATABASE_URL` / `DATABASE_URL_SYNC` for `Settings` when `.env` is absent; added masked ephemeral URLs in `.github/workflows/backend-tests.yml`.
+  - `test_phase14_ci_and_release_hygiene.py` initially matched Python `secrets.token_hex`; tightened regex to GitHub Actions `\$\{\{\s*secrets\.`.
+  - Live `docker compose --profile local-ollama up -d` in this pre-Phase-13 checkout showed `CONTAINER_OLLAMA_URL=http://localhost:11434` until `COMPOSE_OLLAMA_BASE_URL=http://ollama:11434` was supplied (documented in `FINAL_PRODUCTION_READINESS_REPORT.md` Section 13 without modifying private `.env`).
+- **Current Status:** **Completed (Awaiting Independent Audit)**
+- **Next Step:** Present final Phase 14 report and await independent Workspace audit review.
+
+---
+
+### Step 34 — Final Documentation Reconciliation (`2026-12-19`, Documentation-Only)
+
+- **Objective:** Reconcile project documentation with the Phase 14 independent Workspace audit verdict (`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`) and the historical Phase 12 fourth independent Workspace audit closure (`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`), while explicitly preserving the limitation that GitHub Actions workflows have not yet executed on GitHub-hosted runners.
+- **Files Modified (Documentation-Only):**
+  - `PROJECT_STATUS.md`, `PROJECT_CONTEXT.md`, `DEVELOPMENT_PLAN.md`, `docs/verification/FINAL_PRODUCTION_READINESS_REPORT.md`, `docs/verification/PHASE12_QA_VERIFICATION.md`, `PHASE12_HANDOFF.md`, `docs/verification/PHASE13_DEPLOYMENT_VERIFICATION.md`, `docs/development/DEVELOPMENT_LOG.md`.
+- **Reconciliation Details:**
+  - Updated Phase 12 status from awaiting re-audit to **`CLOSED — READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`** following the fourth independent Workspace audit (recorded from the project owner handover/reconciliation record; explicitly noting the standalone fourth audit report file is not archived in the repository without fabricating any report, while preserving Round 3 test counts and documented non-blocking limitations).
+  - Updated Phase 14 status to **`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`** following the Phase 14 independent Workspace audit, retaining the explicit handover limitation that `.github/workflows/*.yml` have not yet executed on GitHub-hosted runners (no remote CI success claimed).
+  - Executed **no** application code edits, workflow edits, database/volume operations, Docker lifecycle commands, or new tests in this documentation reconciliation step.
+  - Final two documentation audit corrections (`2026-12-19`): replaced the remaining stale `"Phase 12 has not started."` note on `DEVELOPMENT_PLAN.md` line 220 with Phase 12's closed `READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS` verdict and historical reconciliation context, and made repository-root `PHASE12_HANDOFF.md` paths unambiguous across status/verification links (without duplicating or moving `PHASE12_HANDOFF.md`).
+- **Current Status:** **Completed** (`READY WITH DOCUMENTED NON-BLOCKING LIMITATIONS`).

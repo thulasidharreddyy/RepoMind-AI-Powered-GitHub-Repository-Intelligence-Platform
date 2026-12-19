@@ -22,7 +22,12 @@ from app.agents.aggregator import (
 )
 from app.agents.graph import build_agent_graph
 from app.agents.sanitizer import sanitize_public_error, sanitize_public_text
-from app.agents.specialists import evaluate_specialist_finding
+from app.agents.specialists import (
+    _bound_value,
+    _extract_chunk_ast_facts,
+    _has_input,
+    evaluate_specialist_finding,
+)
 from app.agents.state import (
     FINDING_CONFIRMED_DEFECT,
     FINDING_EVIDENCE_SUPPORTED,
@@ -98,6 +103,257 @@ def _chunk(
         document=text,
         snippet=text,
     )
+
+
+@pytest.mark.parametrize(("claim", "body", "verified", "reason"), [
+    ("open redirect", 'return RedirectResponse("/home")', False, "destination"),
+    ("open redirect", 'target = "/home"\nreturn RedirectResponse(target)', False, "destination"),
+    ("open redirect", 'target = url\nurl = "/home"\nreturn RedirectResponse(url)', False, "destination"),
+    ("open redirect", 'return RedirectResponse(url="/home", headers=url)', False, "destination"),
+    ("open redirect", 'target = url\nurl = "/home"\nreturn RedirectResponse(url=target)', True, None),
+    ("open redirect", 'response.headers["Location"] = url', True, None),
+    ("open redirect", 'if not is_safe_url(other): raise ValueError()\nreturn redirect(url)', True, None),
+    ("open redirect", 'response = redirect(url)\nif not is_safe_url(url): raise ValueError()', True, None),
+    ("open redirect", 'if is_safe_url(url): log(url)\nreturn redirect(url)', True, None),
+    ("open redirect", 'if other:\n    if not is_safe_url(url): raise ValueError()\nreturn redirect(url)', True, None),
+    ("open redirect", 'target = url\nif not is_safe_url(target): raise ValueError()\nreturn redirect(url)', False, "check"),
+    ("open redirect", 'if is_safe_url(url): return redirect(url)', False, "check"),
+    ("open redirect", 'if not is_safe_url(url): return\nelse: return redirect(url)', False, "check"),
+    ("open redirect", 'if url.startswith("/") and not url.startswith("//"): return redirect(url)', False, "check"),
+    ("open redirect", 'if url.startswith("/") and not other.startswith("//"): return redirect(url)', True, None),
+    ("open redirect", 'if not is_safe_url(url): return redirect(url)', True, None),
+    ("open redirect", 'if not is_safe_url(url): return\nurl = other\nreturn redirect(url)', True, None),
+    ("command injection", 'subprocess.run("echo fixed", shell=True)', False, "command"),
+    ("command injection", 'cmd = "echo fixed"\nsubprocess.run(args=cmd, shell=True, cwd=url)', False, "command"),
+    ("command injection", 'cmd = "fixed"\nos.system(f"echo {cmd}")', False, "command"),
+    ("command injection", 'os.system("echo {{}}".format(url))', False, "command"),
+    ("command injection", 'os.system("echo {0}".format("fixed", url))', False, "command"),
+    ("command injection", 'os.system("echo {}".format(url))', True, None),
+    ("command injection", 'if urlparse(url).hostname not in {"example.com"}: return\nos.system(url)', True, None),
+    ("command injection", 'cmd = url\nsubprocess.run(args=cmd, shell=True)', True, None),
+    ("command injection", 'cmd = f"echo {url}"\nsubprocess.run(cmd, shell=True)', True, None),
+    ("command injection", 'os.system("echo " + request.args["q"])', True, None),
+    ("command injection", 'if url not in {"date", "whoami"}: return\nos.system(url)', False, "check"),
+    ("SSRF", 'return requests.get("https://fixed.example", params=url)', False, "destination"),
+    ("SSRF", 'return requests.get(url)', False, "request input"),
+    ("SSRF", 'if ipaddress.ip_address(other).is_private: raise ValueError()\nreturn requests.get(url)', False, "request input"),
+    ("SSRF", 'reply = requests.get(url)\nif ipaddress.ip_address(url).is_private: return', False, "request input"),
+])
+def test_a4_sink_inputs_and_order(claim, body, verified, reason):
+    code = "def go(url, other, request):\n    " + body.replace("\n", "\n    ")
+    result = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown=f"- [confirmed_defect] go allows {claim} in [app/go.py:1-15].",
+        prompt_chunks=[_chunk("app/go.py", symbol="go", text=code)],
+    )
+    finding, = result.structured_findings
+    assert finding["category"] == (FINDING_CONFIRMED_DEFECT if verified else FINDING_POTENTIAL_ISSUE)
+    assert finding["evidence_verified"] is verified
+    if reason:
+        assert reason in finding["uncertainty_note"].lower()
+
+
+@pytest.mark.parametrize(("body", "guarded"), [
+    ("return requests.request('GET', target)", False),
+    ("if ipaddress.ip_address(other).is_private: raise ValueError()\nreturn requests.get(target)", False),
+    ("reply = requests.get(target)\nif addr.is_private: return", False),
+    ("if addr.is_private or addr.is_loopback: raise ValueError()\nreturn requests.get(url=target)", True),
+    ("if addr.is_private and other: return\nreturn requests.get(target)", False),
+    ("if addr.is_private: return\ntarget = request.args['other']\nreturn requests.get(target)", False),
+    ("if addr.is_private: return\nrequests.get(target)\nreturn requests.get(request.args['next'])", False),
+])
+def test_a4_ssrf_guard_must_cover_the_fetched_input(body, guarded):
+    code = (
+        "def fetch(request, other):\n"
+        "    url = request.args.get('url')\n"
+        "    target = url\n"
+        "    addr = ipaddress.ip_address(urlparse(url).hostname)\n    "
+    ) + body.replace("\n", "\n    ")
+    result = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown="- [confirmed_defect] fetch permits SSRF via requests in [app/fetch.py:1-15].",
+        prompt_chunks=[_chunk("app/fetch.py", symbol="fetch", text=code)],
+    )
+    finding, = result.structured_findings
+    assert finding["category"] == (FINDING_POTENTIAL_ISSUE if guarded else FINDING_CONFIRMED_DEFECT)
+    assert finding["evidence_verified"] is not guarded
+    if guarded:
+        assert "check" in finding["uncertainty_note"].lower()
+
+
+def test_a4_shared_citation_proves_only_the_sql_claim():
+    chunk = _chunk("app/go.py", symbol="go", text=(
+        "def go(url):\n"
+        "    cursor.execute(f'SELECT * FROM t WHERE id = {url}')\n"
+        "    return RedirectResponse('/home')\n"
+    ))
+    finding = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown=(
+            "- [confirmed_defect] go allows SQL injection in [app/go.py:1-15].\n"
+            "- [confirmed_defect] go allows open redirect in [app/go.py:1-15]."
+        ),
+        prompt_chunks=[chunk],
+    )
+    aggregate = aggregate_specialist_findings_detailed(
+        findings=[finding], all_evidence_chunks=[chunk], prompt_visible_chunks=[chunk],
+    )
+    for stage in (finding, aggregate):
+        assert [(f["category"], f["evidence_verified"]) for f in stage.structured_findings] == [
+            (FINDING_CONFIRMED_DEFECT, True), (FINDING_POTENTIAL_ISSUE, False),
+        ]
+
+
+@pytest.mark.parametrize(("fixed", "dynamic"), [
+    ("via `local_target` on line 4", "via `url` on line 5"),
+    ("via local_target", "via url"),
+    ("on line 4", "on line 5"),
+    ("via `RedirectResponse(local_target)`", "via `RedirectResponse(url)`"),
+])
+def test_a4_shared_citation_binds_each_redirect_to_its_own_destination(fixed, dynamic):
+    chunk = _chunk("app/go.py", end=5, symbol="go", text=(
+        "def go(url, use_local):\n"
+        '    local_target = "/home"\n'
+        "    if use_local:\n"
+        "        return RedirectResponse(local_target)\n"
+        "    return RedirectResponse(url)"
+    ))
+    finding = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown=(
+            f"- [confirmed_defect] go allows open redirect {fixed} in [app/go.py:1-5].\n"
+            f"- [confirmed_defect] go allows open redirect {dynamic} in [app/go.py:1-5]."
+        ),
+        prompt_chunks=[chunk],
+    )
+    aggregate = aggregate_specialist_findings_detailed(
+        findings=[finding], all_evidence_chunks=[chunk], prompt_visible_chunks=[chunk],
+    )
+    for stage in (finding, aggregate):
+        local, external = stage.structured_findings
+        assert local["category"] == FINDING_POTENTIAL_ISSUE
+        assert local["evidence_verified"] is False
+        assert "destination" in local["uncertainty_note"].lower()
+        assert external["category"] == FINDING_CONFIRMED_DEFECT
+        assert external["evidence_verified"] is True
+        assert external["uncertainty_note"] is None
+        assert stage.grounding_status == GROUNDING_PARTIAL
+    assert aggregate.grounded is False
+
+
+@pytest.mark.parametrize(("write", "resolved_type"), [
+    ('url = "/home"', "string"),
+    ('fixed = url = "/home"', "string"),
+    ('(url := "/home")', "string"),
+    ('for url in ("/home",): pass', None),
+    ('for url, *rest in (("/home",),): pass', None),
+    ('url += "/home"', None),
+    ('local and (url := "/home")', None),
+])
+def test_a4_rebinding_shadows_parameter_without_erasing_earlier_alias(write, resolved_type):
+    chunk = _chunk("app/go.py", end=6, symbol="go", text=(
+        "def go(url, local):\n"
+        "    external = url\n"
+        f"    {write}\n"
+        "    if local:\n"
+        "        return RedirectResponse(url)\n"
+        "    return RedirectResponse(external)"
+    ))
+    scopes, _ = _extract_chunk_ast_facts(chunk)
+    scope = next(scope for scope in scopes if scope.name == "go")
+    local, external = (call.pos_args[0] for call in scope.calls)
+    resolved = _bound_value(scope, local)
+    assert (resolved.type if resolved is not None else None) == resolved_type
+    assert not _has_input(scope, local, "redirect")
+    assert _has_input(scope, external, "redirect")
+
+    finding = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown=(
+            "- [confirmed_defect] go allows open redirect via `url` on line 5 in [app/go.py:1-6].\n"
+            "- [confirmed_defect] go allows open redirect via `external` on line 6 in [app/go.py:1-6]."
+        ),
+        prompt_chunks=[chunk],
+    )
+    aggregate = aggregate_specialist_findings_detailed(
+        findings=[finding], all_evidence_chunks=[chunk], prompt_visible_chunks=[chunk],
+    )
+    for stage in (finding, aggregate):
+        local_finding, external_finding = stage.structured_findings
+        assert local_finding["category"] == FINDING_POTENTIAL_ISSUE
+        assert local_finding["evidence_verified"] is False
+        assert external_finding["category"] == FINDING_CONFIRMED_DEFECT
+        assert external_finding["evidence_verified"] is True
+        assert stage.grounding_status == GROUNDING_PARTIAL
+    assert aggregate.grounded is False
+
+
+@pytest.mark.parametrize(("hint", "verified"), [
+    ("", False),
+    ("via RedirectResponse", False),
+    ("to an arbitrary url", False),
+    ("from the first RedirectResponse call using a user-provided url", False),
+    ("via the url parameter", True),
+    ("via local_target on line 45", False),
+    ("via url on line 44", False),
+    ("via use_local on line 45", False),
+    ("for `use_local` on line 45", False),
+    ('via `RedirectResponse("/home")` on line 45', False),
+    ("on line 5", False),
+    ("on lines 44-45", False),
+    ("on lines 45 and 44", False),
+    ("via url on line 45", True),
+    ("via user-controlled input on line 45", True),
+    ("(line 45)", True),
+    ("on line 46", True),
+])
+def test_a4_redirect_location_and_operand_must_agree(hint, verified):
+    chunk = _chunk("app/go.py", start=41, end=47, symbol="go", text=(
+        "def go(url, use_local):\n"
+        '    local_target = "/home"\n'
+        "    if use_local:\n"
+        "        return RedirectResponse(url=local_target, headers=url)\n"
+        "    return RedirectResponse(\n"
+        "        url=url\n"
+        "    )"
+    ))
+    result = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown=f"- [confirmed_defect] go allows open redirect {hint} in [app/go.py:41-47].",
+        prompt_chunks=[chunk],
+    )
+    item, = result.structured_findings
+    assert item["category"] == (FINDING_CONFIRMED_DEFECT if verified else FINDING_POTENTIAL_ISSUE)
+    assert item["evidence_verified"] is verified
+    if not verified:
+        assert item["uncertainty_note"]
+
+
+@pytest.mark.parametrize(("hint", "verified"), [
+    ("via target", False),
+    ("via target on line 3", False),
+    ("via target on line 5", True),
+    ("via redirect(target) on line 5", False),
+    ("via Location header", True),
+])
+def test_a4_reused_redirect_operand_requires_a_specific_operation(hint, verified):
+    chunk = _chunk("app/go.py", end=5, symbol="go", text=(
+        "def go(url):\n"
+        '    target = "/home"\n'
+        "    response = redirect(target)\n"
+        "    target = url\n"
+        '    response.headers["Location"] = target'
+    ))
+    result = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY,
+        summary_markdown=f"- [confirmed_defect] go allows open redirect {hint} in [app/go.py:1-5].",
+        prompt_chunks=[chunk],
+    )
+    item, = result.structured_findings
+    assert item["category"] == (FINDING_CONFIRMED_DEFECT if verified else FINDING_POTENTIAL_ISSUE)
+    assert item["evidence_verified"] is verified
+    if not verified:
+        assert item["uncertainty_note"]
 
 
 class _DummyChatModel:
@@ -1268,3 +1524,64 @@ async def test_b1_unit_terminal_write_recovery_backoff_retry_and_exhaustion(monk
     reset_agent_shutdown()
     assert is_agent_shutdown_in_progress() is False
     clear_terminal_recovery_state()
+
+
+@pytest.mark.parametrize(("write", "expected"), [
+    ('url, status = "/home", 302', False),
+    ('url, status = (external, 302)', True),
+    ('url, status = unknown_pair()', False),
+])
+def test_redirect_claim_checks_callee_and_reassigned_operand(write, expected):
+    chunk = _chunk("app/go.py", end=6, symbol="go", text=(
+        "def go(url, use_local):\n"
+        "    external = url\n"
+        f"    {write}\n"
+        "    if use_local:\n"
+        "        return RedirectResponse(url, status_code=status)\n"
+        "    return RedirectResponse(external)"
+    ))
+    hints = ["via `unrelated(external)` on line 6", "via `other.RedirectResponse` on line 6",
+             "via `url` on line 5", "via `external` on line 6"]
+    finding = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY, prompt_chunks=[chunk],
+        summary_markdown="\n".join(
+            f"- [confirmed_defect] go allows open redirect {hint} in [app/go.py:1-6]."
+            for hint in hints
+        ),
+    )
+    aggregate = aggregate_specialist_findings_detailed(
+        findings=[finding], all_evidence_chunks=[chunk], prompt_visible_chunks=[chunk],
+    )
+    for stage in (finding, aggregate):
+        assert [(item["category"], item["evidence_verified"]) for item in stage.structured_findings] == [
+            (FINDING_CONFIRMED_DEFECT if valid else FINDING_POTENTIAL_ISSUE, valid)
+            for valid in [False, False, expected, True]
+        ]
+        assert stage.grounding_status == GROUNDING_PARTIAL
+
+
+@pytest.mark.parametrize("hint", [
+    "in `redirect` via `url`",
+    "in `redirect` on line 5",
+    'on line 5 to "/home"',
+])
+def test_redirect_conflicting_hints_cannot_borrow_other_call(hint):
+    chunk = _chunk("app/go.py", end=5, symbol="go", text=(
+        "def go(url, use_local):\n"
+        '    local_target = "/home"\n'
+        "    if use_local:\n"
+        "        return redirect(local_target)\n"
+        "    return RedirectResponse(url)"
+    ))
+    finding = evaluate_specialist_finding(
+        agent_name=ROUTE_SECURITY, prompt_chunks=[chunk],
+        summary_markdown=f"- [confirmed_defect] go allows open redirect {hint} in [app/go.py:1-5].",
+    )
+    aggregate = aggregate_specialist_findings_detailed(
+        findings=[finding], all_evidence_chunks=[chunk], prompt_visible_chunks=[chunk],
+    )
+    for stage in (finding, aggregate):
+        item, = stage.structured_findings
+        assert item["category"] == FINDING_POTENTIAL_ISSUE
+        assert item["evidence_verified"] is False
+        assert item["uncertainty_note"]

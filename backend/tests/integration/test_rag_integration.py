@@ -65,9 +65,10 @@ class _RecordingFakeChatModel:
                 yield AIMessageChunk(content=tok)
 
 
-def _seed_fastapi_like_repo(db_session, *, slug: str):
+def _seed_fastapi_like_repo(db_session, *, slug: str, user_id=None):
     unique_slug = f"{slug}-{uuid.uuid4().hex[:6]}"
     repo = Repository(
+        user_id=user_id,
         owner="phase5-test",
         name=slug,
         full_name=f"phase5-test/{unique_slug}",
@@ -248,13 +249,13 @@ async def test_conversation_cascade_and_code_unit_set_null(db_session):
 
 
 @pytest.mark.asyncio
-async def test_real_bge_rag_retrieve_ask_stream_and_history_crud(client, db_session, tmp_path):
+async def test_real_bge_rag_retrieve_ask_stream_and_history_crud(client, db_session, test_user, tmp_path):
     """
     End-to-end Phase 5 API integration against real PostgreSQL (`repomind_test`),
     real `BAAI/bge-small-en-v1.5` embeddings, exact citation validator, and ChromaDB.
     """
-    repo = _seed_fastapi_like_repo(db_session, slug="rag-e2e-fastapi")
-    repo_other = _seed_fastapi_like_repo(db_session, slug="rag-e2e-other")
+    repo = _seed_fastapi_like_repo(db_session, slug="rag-e2e-fastapi", user_id=test_user.id)
+    repo_other = _seed_fastapi_like_repo(db_session, slug="rag-e2e-other", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5",
         cache_dir=settings.embedding_cache_dir,
@@ -411,7 +412,7 @@ async def test_real_bge_rag_retrieve_ask_stream_and_history_crud(client, db_sess
 
 
 @pytest.mark.asyncio
-async def test_no_evidence_abstention_stale_vectors_and_ownership_rejection(client, db_session, tmp_path):
+async def test_no_evidence_abstention_stale_vectors_and_ownership_rejection(client, db_session, test_user, tmp_path):
     """
     Blocker 2 + Finding 3 Integration:
       - Similarity threshold filtering out all hits -> abstains deterministically without calling Ollama or persisting.
@@ -420,8 +421,8 @@ async def test_no_evidence_abstention_stale_vectors_and_ownership_rejection(clie
       - Cross-repository vector ownership mismatch -> rejected unconditionally.
       - When Ollama is DOWN: no-evidence still abstains cleanly (HTTP 200), while valid evidence fails cleanly (HTTP 503).
     """
-    repo_a = _seed_fastapi_like_repo(db_session, slug="rag-reconcile-a")
-    repo_b = _seed_fastapi_like_repo(db_session, slug="rag-reconcile-b")
+    repo_a = _seed_fastapi_like_repo(db_session, slug="rag-reconcile-a", user_id=test_user.id)
+    repo_b = _seed_fastapi_like_repo(db_session, slug="rag-reconcile-b", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5",
         cache_dir=settings.embedding_cache_dir,
@@ -585,7 +586,7 @@ async def test_no_evidence_abstention_stale_vectors_and_ownership_rejection(clie
 
 
 @pytest.mark.asyncio
-async def test_bounded_sql_history_query_on_long_conversation(client, db_session, tmp_path):
+async def test_bounded_sql_history_query_on_long_conversation(client, db_session, test_user, tmp_path):
     """
     Finding 5 Integration:
       Seed 20 historical turns (40 DB Message rows) and assert:
@@ -594,7 +595,7 @@ async def test_bounded_sql_history_query_on_long_conversation(client, db_session
     """
     from tests.integration.conftest import test_engine
 
-    repo = _seed_fastapi_like_repo(db_session, slug="rag-bounded-hist")
+    repo = _seed_fastapi_like_repo(db_session, slug="rag-bounded-hist", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5",
         cache_dir=settings.embedding_cache_dir,
@@ -621,6 +622,7 @@ async def test_bounded_sql_history_query_on_long_conversation(client, db_session
         await _populate_and_embed_fastapi_sample(db_session, repo, emb_svc=emb_svc, v_store=v_store)
 
         conv = Conversation(
+            user_id=test_user.id,
             repository_id=repo.id,
             title="Long history test",
             model_name="qwen2.5:3b",
@@ -673,9 +675,9 @@ async def test_bounded_sql_history_query_on_long_conversation(client, db_session
 
 
 @pytest.mark.asyncio
-async def test_rag_error_status_mapping_400_404_409_503_504(client, db_session, tmp_path):
+async def test_rag_error_status_mapping_400_404_409_503_504(client, db_session, test_user, tmp_path):
     """Verify HTTP status mapping across missing repos, locks, unembedded state, and Ollama errors."""
-    repo = _seed_fastapi_like_repo(db_session, slug="rag-err-map")
+    repo = _seed_fastapi_like_repo(db_session, slug="rag-err-map", user_id=test_user.id)
     await db_session.commit()
 
     emb_svc = EmbeddingService(
@@ -754,7 +756,7 @@ async def test_rag_error_status_mapping_400_404_409_503_504(client, db_session, 
 
 
 @pytest.mark.asyncio
-async def test_rest_and_sse_citation_provenance_budget_exclusion(client, db_session, tmp_path, monkeypatch):
+async def test_rest_and_sse_citation_provenance_budget_exclusion(client, db_session, test_user, tmp_path, monkeypatch):
     """
     Phase 5.1 Provenance Integration:
       - Repository has >= 3 embedded CodeUnits (`solve_dependencies`, `APIRoute`, `OAuth2PasswordBearer`).
@@ -765,7 +767,7 @@ async def test_rest_and_sse_citation_provenance_budget_exclusion(client, db_sess
         prompt-visible chunk -> cited_in_answer=True, included_in_prompt=True;
         retrieved-but-excluded chunk -> cited_in_answer=False, included_in_prompt=False, added to rejected_citations.
     """
-    repo = _seed_fastapi_like_repo(db_session, slug="rag-provenance")
+    repo = _seed_fastapi_like_repo(db_session, slug="rag-provenance", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5",
         cache_dir=settings.embedding_cache_dir,

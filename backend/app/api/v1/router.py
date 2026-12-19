@@ -6,15 +6,22 @@ Adding a new feature = create its router and include it here.
 """
 
 from fastapi import APIRouter
-from app.api.v1.endpoints import agents, chat, health, repositories
+from app.api.v1.endpoints import agents, architecture, auth, chat, comparisons, health, repositories
 
 api_router = APIRouter()
 
-# Health check — always the first route, used by Docker and load balancers
+# Health check — always public, used by Docker and load balancers
 api_router.include_router(
     health.router,
     prefix="/health",
     tags=["Health"],
+)
+
+# Authentication — registration, login, token refresh, and profile (Phase 9)
+api_router.include_router(
+    auth.router,
+    prefix="/auth",
+    tags=["Authentication"],
 )
 
 # Repositories — GitHub ingestion and metadata management
@@ -22,6 +29,13 @@ api_router.include_router(
     repositories.router,
     prefix="/repositories",
     tags=["Repositories"],
+)
+
+# Architecture & Dependency Visualization (Phase 8 — repo-scoped dependency graphs)
+api_router.include_router(
+    architecture.router,
+    prefix="/repositories",
+    tags=["Architecture & Dependency Graph"],
 )
 
 # Chat & RAG — Natural-language codebase Q&A (Phase 5)
@@ -38,7 +52,9 @@ api_router.include_router(
     tags=["AI Agents"],
 )
 
-# Future routes will be added here as phases progress:
-# api_router.include_router(auth.router, prefix="/auth", tags=["Authentication"])
-# api_router.include_router(analysis.router, prefix="/analysis", tags=["Analysis"])
-# api_router.include_router(comparisons.router, prefix="/comparisons", tags=["Comparisons"])
+# Comparisons — Side-by-side multi-repository comparison (Phase 7)
+api_router.include_router(
+    comparisons.router,
+    prefix="/comparisons",
+    tags=["Comparisons"],
+)

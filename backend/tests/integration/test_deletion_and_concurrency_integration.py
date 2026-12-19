@@ -43,8 +43,9 @@ class _FastFakeModel:
         return [[float((idx + 1) % 5 + 1)] * self.dim for idx, _ in enumerate(texts)]
 
 
-async def _seed_ready_repo(db_session, *, slug: str, with_token: bool = False) -> Repository:
+async def _seed_ready_repo(db_session, *, slug: str, with_token: bool = False, user_id=None) -> Repository:
     repo = Repository(
+        user_id=user_id,
         owner="phase4-audit",
         name=slug,
         full_name=f"phase4-audit/{slug}",
@@ -121,7 +122,7 @@ async def test_deletion_failure_before_pg_intent_leaves_repo_and_vectors_intact(
 
 @pytest.mark.asyncio
 async def test_chromadb_cleanup_failure_marks_delete_failed_and_allows_idempotent_retry(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """
     Boundaries 3 & 5:
@@ -131,7 +132,9 @@ async def test_chromadb_cleanup_failure_marks_delete_failed_and_allows_idempoten
       - Mutations (/connect, /analyze, /embeddings) return 409 while pending cleanup.
       - Retrying DELETE /repositories/{id} once ChromaDB recovers completes cleanup -> 204.
     """
-    repo = await _seed_ready_repo(db_session, slug="fail-chroma-retry", with_token=True)
+    repo = await _seed_ready_repo(
+        db_session, slug="fail-chroma-retry", with_token=True, user_id=test_user.id
+    )
     repo_id = repo.id
     emb_svc = EmbeddingService(cache_dir=str(tmp_path / "mcache"), model_loader=lambda *_: _FastFakeModel())
     v_store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma_b3"), anonymized_telemetry=False)
@@ -338,10 +341,10 @@ async def test_startup_recovery_finishes_pending_deletions_across_boundaries(
 
 @pytest.mark.asyncio
 async def test_deletion_blocked_while_embedding_sync_holds_lock(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """Barrier test: deletion starting while embedding sync holds the lock returns 409 immediately."""
-    repo = await _seed_ready_repo(db_session, slug="race-emb-vs-del")
+    repo = await _seed_ready_repo(db_session, slug="race-emb-vs-del", user_id=test_user.id)
     repo_id = repo.id
     loop = asyncio.get_running_loop()
 
@@ -391,10 +394,10 @@ async def test_deletion_blocked_while_embedding_sync_holds_lock(
 
 @pytest.mark.asyncio
 async def test_deletion_blocked_while_ingestion_holds_lock(
-    client, db_session, monkeypatch
+    client, db_session, test_user, monkeypatch
 ):
     """Barrier test: deletion starting while background ingestion holds the lock returns 409."""
-    repo = await _seed_ready_repo(db_session, slug="race-ing-vs-del")
+    repo = await _seed_ready_repo(db_session, slug="race-ing-vs-del", user_id=test_user.id)
     repo_id = repo.id
 
     entered_ingest = asyncio.Event()
@@ -438,7 +441,7 @@ async def test_deletion_blocked_while_ingestion_holds_lock(
 
 @pytest.mark.asyncio
 async def test_sync_analyze_and_competing_deletion_blocked_while_deletion_holds_lock(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """
     Barrier test inside critical ChromaDB deletion section:
@@ -448,7 +451,7 @@ async def test_sync_analyze_and_competing_deletion_blocked_while_deletion_holds_
       - Competing second DELETE /repositories/{id} -> 409 (never overlaps!)
       - First deletion finishes -> 204, lock released cleanly.
     """
-    repo = await _seed_ready_repo(db_session, slug="race-del-holds-lock")
+    repo = await _seed_ready_repo(db_session, slug="race-del-holds-lock", user_id=test_user.id)
     repo_id = repo.id
     loop = asyncio.get_running_loop()
 

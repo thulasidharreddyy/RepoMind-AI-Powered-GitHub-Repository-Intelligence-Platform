@@ -1,0 +1,100 @@
+name: Docker Validation & Image Builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-validate-and-build:
+    name: Compose Config & Multi-Stage Image Builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up Python 3.11 for config validation
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate Docker Compose templates and production env propagation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pyyaml
+
+          CI_PG_PW="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          echo "::add-mask::${CI_PG_PW}"
+
+          # 1. Validate local Compose profile using synthetic non-secret password
+          LOCAL_ENV_TMP="$(mktemp)"
+          trap 'rm -f "$LOCAL_ENV_TMP"' EXIT
+          sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=${CI_PG_PW}/" .env.example > "$LOCAL_ENV_TMP"
+          docker compose --env-file "$LOCAL_ENV_TMP" --profile local-ollama config --quiet
+
+          # 2. Validate production sample preserves OLLAMA_BASE_URL rather than falling back to http://ollama:11434
+          docker compose --env-file deploy/.env.production.example config --quiet
+          docker compose --env-file deploy/.env.production.example config > /tmp/prod-compose-rendered.yml
+          python - <<'PY'
+          import yaml
+          with open("/tmp/prod-compose-rendered.yml", encoding="utf-8") as fh:
+              rendered = yaml.safe_load(fh)
+          env = rendered["services"]["backend"]["environment"]
+          assert env["OLLAMA_BASE_URL"] == "https://ollama.internal.example.com", env
+          for svc in ("postgres", "backend", "frontend"):
+              for p in rendered["services"][svc]["ports"]:
+                  assert p.get("host_ip") == "127.0.0.1", f"Non-loopback port on {svc}: {p}"
+          assert "ollama" not in rendered["services"]
+          PY
+          rm -f /tmp/prod-compose-rendered.yml
+
+      - name: Build backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          load: true
+          tags: repomind-backend:ci-check
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      - name: Build frontend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          load: true
+          tags: repomind-frontend:ci-check
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
+
+      - name: Verify built container metadata
+        run: |
+          docker image inspect repomind-backend:ci-check --format '{{.Config.User}}|{{json .Config.Healthcheck}}' | grep -q '^repomind|'
+          docker image inspect repomind-frontend:ci-check --format '{{json .Config.Healthcheck}}' | grep -q 'wget'
+
+      - name: Summarize Docker validation
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "### Docker Compose & Image Build Validation" >> "$GITHUB_STEP_SUMMARY"
+            echo "- \`docker compose config --quiet\` (local & production sample), non-root backend image build, and Nginx frontend image build validated with \`push: false\`." >> "$GITHUB_STEP_SUMMARY"
+          fi

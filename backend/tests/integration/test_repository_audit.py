@@ -27,9 +27,10 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-async def test_duplicate_ingestion_rejected_409(client, db_session):
+async def test_duplicate_ingestion_rejected_409(client, db_session, test_user):
     """Verify attempting to connect a repo already ingesting/parsing returns HTTP 409."""
     repo = Repository(
+        user_id=test_user.id,
         owner="audit-org",
         name="duplicate-test",
         full_name="audit-org/duplicate-test",
@@ -97,10 +98,11 @@ async def test_recover_interrupted_ingestions(db_session):
 
 
 @pytest.mark.asyncio
-async def test_token_masking_in_api_response(client, db_session):
+async def test_token_masking_in_api_response(client, db_session, test_user):
     """Verify stored PATs are encrypted at rest and never exposed in API JSON."""
     raw_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
     repo = Repository(
+        user_id=test_user.id,
         owner="secure-org",
         name="token-mask-test",
         full_name="secure-org/token-mask-test",
@@ -224,15 +226,21 @@ async def test_incremental_hash_tracking_and_malformed_isolation(db_session):
 @pytest.mark.migration
 @pytest.mark.asyncio
 async def test_alembic_schema_and_tables_exist(db_session):
-    """Verify Alembic ran migrations on repomind_test and all Phase 2-6 tables & columns are active."""
+    """Verify Alembic ran migrations on repomind_test and all schema tables & columns through Phase 9 are active."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    expected_head = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
+    assert expected_head == "0011_phase9_users"
     rev = (await db_session.execute(text("SELECT version_num FROM alembic_version"))).scalar()
-    assert rev == "0009_phase6_final_remediation"
+    assert rev == expected_head
 
     tables = (
         await db_session.execute(
             text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         )
     ).scalars().all()
+    assert "users" in tables
     assert "repositories" in tables
     assert "repository_files" in tables
     assert "code_units" in tables
@@ -242,6 +250,8 @@ async def test_alembic_schema_and_tables_exist(db_session):
     assert "agent_runs" in tables
     assert "agent_step_logs" in tables
     assert "agent_source_references" in tables
+    assert "comparisons" in tables
+    assert "comparison_source_references" in tables
 
     repo_cols = set(
         (
@@ -253,7 +263,7 @@ async def test_alembic_schema_and_tables_exist(db_session):
             )
         ).scalars().all()
     )
-    assert {"embedding_status", "embedded_units_count", "last_embedded_at", "deletion_requested_at"}.issubset(
+    assert {"user_id", "embedding_status", "embedded_units_count", "last_embedded_at", "deletion_requested_at"}.issubset(
         repo_cols
     )
 
@@ -283,13 +293,14 @@ async def test_alembic_schema_and_tables_exist(db_session):
 
 
 @pytest.mark.asyncio
-async def test_analyze_rejected_409_during_ingestion_and_lock(client, db_session):
+async def test_analyze_rejected_409_during_ingestion_and_lock(client, db_session, test_user):
     """
     Task 4 Concurrency Regression:
       - POST /analyze returns HTTP 409 when repository status is connected/fetching_tree/fetching_files/parsing.
       - POST /analyze returns HTTP 409 when per-repository lock is held even if DB status is ready.
     """
     repo = Repository(
+        user_id=test_user.id,
         owner="conc-org",
         name="busy-repo",
         full_name="conc-org/busy-repo",
@@ -320,12 +331,13 @@ async def test_analyze_rejected_409_during_ingestion_and_lock(client, db_session
 
 
 @pytest.mark.asyncio
-async def test_concurrent_analyze_calls_do_not_duplicate_code_units(client, db_session):
+async def test_concurrent_analyze_calls_do_not_duplicate_code_units(client, db_session, test_user):
     """
     Firing concurrent POST /analyze requests on the same repository must serialize/reject
     conflicts cleanly without leaving duplicate CodeUnit records in PostgreSQL.
     """
     repo = Repository(
+        user_id=test_user.id,
         owner="conc-org",
         name="parallel-analyze",
         full_name="conc-org/parallel-analyze",

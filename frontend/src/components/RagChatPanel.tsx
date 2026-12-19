@@ -12,6 +12,10 @@ import {
   ShieldAlert,
 } from 'lucide-react'
 import Button from '@/components/ui/Button'
+import { CodePreview } from '../code/CodePreview'
+import '../code/code.css'
+import './chat.css'
+import { authFetch } from '@/utils/authFetch'
 
 interface RepositorySummary {
   id: string
@@ -46,6 +50,7 @@ interface ChatTurn {
   grounded?: boolean
   abstained?: boolean
   rejected_citations?: string[]
+  interrupted?: boolean
   sources?: SourceReference[]
 }
 
@@ -78,13 +83,24 @@ interface ConversationDetailPayload extends ConversationSummary {
 const isAbortError = (err: unknown): boolean =>
   typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError'
 
-export const RagChatPanel: React.FC = () => {
+export const RagChatPanel: React.FC<{
+  initialRepoId?: string | null
+  lockRepository?: boolean
+  onSource?: (repoId: string, source: SourceReference) => void
+}> = ({ initialRepoId = null, lockRepository = false, onSource }) => {
+  const transcriptRef = useRef<HTMLDivElement>(null)
+  const followRef = useRef(true)
+  const preferredRepoRef = useRef(initialRepoId)
   const [repos, setRepos] = useState<RepositorySummary[]>([])
   const [selectedRepoId, setSelectedRepoId] = useState<string>('')
   const [question, setQuestion] = useState('')
   const [conversationId, setConversationId] = useState<string | null>(null)
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [streaming, setStreaming] = useState(false)
+  useEffect(() => {
+    const el = transcriptRef.current
+    if (el && followRef.current) el.scrollTop = el.scrollHeight
+  }, [turns])
   const [syncingByRepo, setSyncingByRepo] = useState<Record<string, boolean>>({})
   const [error, setError] = useState<string | null>(null)
   const [expandedSnippetKey, setExpandedSnippetKey] = useState<string | null>(null)
@@ -155,11 +171,18 @@ export const RagChatPanel: React.FC = () => {
     reposAbortRef.current = controller
     const reqSeq = ++reposSeqRef.current
     try {
-      const resp = await fetch('/api/v1/repositories', { signal: controller.signal })
-      if (!resp.ok || !isMountedRef.current || reposSeqRef.current !== reqSeq) return
+      const resp = await authFetch('/api/v1/repositories', { signal: controller.signal })
+      if (!isMountedRef.current || reposSeqRef.current !== reqSeq) return
+      if (!resp.ok) throw new Error('Repositories unavailable. Use Refresh Repos to retry.')
       const data: RepositorySummary[] = await resp.json()
       if (!isMountedRef.current || reposSeqRef.current !== reqSeq) return
       setRepos(data)
+      if (lockRepository) {
+        const id = data.find((r) => r.id === initialRepoId)?.id ?? ''
+        activeRepoIdRef.current = id
+        setSelectedRepoId(id)
+        return
+      }
       setSelectedRepoId((current) => {
         if (current && data.some((r) => r.id === current)) {
           activeRepoIdRef.current = current
@@ -170,6 +193,7 @@ export const RagChatPanel: React.FC = () => {
           return ''
         }
         const preferred =
+          data.find((r) => r.id === preferredRepoRef.current) ||
           data.find((r) => r.status === 'ready' && r.embedding_status === 'ready') ||
           data.find((r) => r.status === 'ready') ||
           data[0]
@@ -178,19 +202,21 @@ export const RagChatPanel: React.FC = () => {
       })
     } catch (err) {
       if (isAbortError(err)) return
-      // Keep UI quiet if backend is starting up; System Status panel reports connectivity.
+      if (isMountedRef.current && reposSeqRef.current === reqSeq)
+        setError('Repositories unavailable. Use Refresh Repos to retry.')
     } finally {
       if (reposAbortRef.current === controller) {
         reposAbortRef.current = null
       }
     }
-  }, [])
+  }, [initialRepoId, lockRepository])
 
   const loadConversations = useCallback(async (repoId: string) => {
     listAbortRef.current?.abort()
     listAbortRef.current = null
     const requestSeq = ++listSeqRef.current
 
+    if (!isMountedRef.current) return
     if (!repoId) {
       setConversations([])
       setHistoryError(null)
@@ -203,11 +229,15 @@ export const RagChatPanel: React.FC = () => {
     setConversationsLoading(true)
     setHistoryError(null)
     try {
-      const resp = await fetch(
+      const resp = await authFetch(
         `/api/v1/chat/conversations?repository_id=${encodeURIComponent(repoId)}`,
-        { signal: controller.signal }
+        { signal: controller.signal },
       )
-      if (!isMountedRef.current || listSeqRef.current !== requestSeq || activeRepoIdRef.current !== repoId) {
+      if (
+        !isMountedRef.current ||
+        listSeqRef.current !== requestSeq ||
+        activeRepoIdRef.current !== repoId
+      ) {
         return
       }
       if (!resp.ok) {
@@ -215,14 +245,22 @@ export const RagChatPanel: React.FC = () => {
         throw new Error(body.detail || `Failed to load conversation history (${resp.status})`)
       }
       const data: ConversationSummary[] = await resp.json()
-      if (!isMountedRef.current || listSeqRef.current !== requestSeq || activeRepoIdRef.current !== repoId) {
+      if (
+        !isMountedRef.current ||
+        listSeqRef.current !== requestSeq ||
+        activeRepoIdRef.current !== repoId
+      ) {
         return
       }
       // Enforce strict client-side repo scoping alongside server filter
       setConversations(data.filter((c) => c.repository_id === repoId))
     } catch (err) {
       if (isAbortError(err)) return
-      if (!isMountedRef.current || listSeqRef.current !== requestSeq || activeRepoIdRef.current !== repoId) {
+      if (
+        !isMountedRef.current ||
+        listSeqRef.current !== requestSeq ||
+        activeRepoIdRef.current !== repoId
+      ) {
         return
       }
       setConversations([])
@@ -277,7 +315,7 @@ export const RagChatPanel: React.FC = () => {
     setSyncingByRepo((prev) => ({ ...prev, [targetRepoId]: true }))
     setError(null)
     try {
-      const resp = await fetch(`/api/v1/repositories/${targetRepoId}/embeddings`, {
+      const resp = await authFetch(`/api/v1/repositories/${targetRepoId}/embeddings`, {
         method: 'POST',
       })
       const isSameActiveRepo = activeRepoIdRef.current === targetRepoId
@@ -348,10 +386,17 @@ export const RagChatPanel: React.FC = () => {
     setError(null)
     setExpandedSnippetKey(null)
     try {
-      const resp = await fetch(`/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}`, {
-        signal: controller.signal,
-      })
-      if (!isMountedRef.current || detailSeqRef.current !== detailSeq || activeRepoIdRef.current !== targetRepoId) {
+      const resp = await authFetch(
+        `/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}`,
+        {
+          signal: controller.signal,
+        },
+      )
+      if (
+        !isMountedRef.current ||
+        detailSeqRef.current !== detailSeq ||
+        activeRepoIdRef.current !== targetRepoId
+      ) {
         return
       }
       if (!resp.ok) {
@@ -359,7 +404,11 @@ export const RagChatPanel: React.FC = () => {
         throw new Error(body.detail || `Failed to open conversation (${resp.status})`)
       }
       const detail: ConversationDetailPayload = await resp.json()
-      if (!isMountedRef.current || detailSeqRef.current !== detailSeq || activeRepoIdRef.current !== targetRepoId) {
+      if (
+        !isMountedRef.current ||
+        detailSeqRef.current !== detailSeq ||
+        activeRepoIdRef.current !== targetRepoId
+      ) {
         return
       }
       if (detail.repository_id !== activeRepoIdRef.current) {
@@ -374,14 +423,18 @@ export const RagChatPanel: React.FC = () => {
           content: m.content,
           model_name: m.model_name,
           latency_ms: m.latency_ms,
-          grounded: m.role === 'assistant',
+          grounded: undefined,
           abstained: false,
           sources: m.sources || [],
-        }))
+        })),
       )
     } catch (err) {
       if (isAbortError(err)) return
-      if (!isMountedRef.current || detailSeqRef.current !== detailSeq || activeRepoIdRef.current !== targetRepoId) {
+      if (
+        !isMountedRef.current ||
+        detailSeqRef.current !== detailSeq ||
+        activeRepoIdRef.current !== targetRepoId
+      ) {
         return
       }
       setHistoryError(err instanceof Error ? err.message : String(err))
@@ -403,9 +456,12 @@ export const RagChatPanel: React.FC = () => {
     const deleteOpId = ++deleteOpSeqRef.current
     setHistoryError(null)
     try {
-      const resp = await fetch(`/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}`, {
-        method: 'DELETE',
-      })
+      const resp = await authFetch(
+        `/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}`,
+        {
+          method: 'DELETE',
+        },
+      )
       if (!isMountedRef.current || activeRepoIdRef.current !== targetRepoId) {
         return
       }
@@ -433,7 +489,7 @@ export const RagChatPanel: React.FC = () => {
     e.preventDefault()
     const trimmed = question.trim()
     const targetRepoId = activeRepoIdRef.current
-    if (!trimmed || !targetRepoId || streaming) return
+    if (!trimmed || !targetRepoId || streaming || streamAbortRef.current) return
 
     detailAbortRef.current?.abort()
     detailAbortRef.current = null
@@ -446,6 +502,7 @@ export const RagChatPanel: React.FC = () => {
     setStreaming(true)
     setQuestion('')
 
+    followRef.current = true
     const userTurnId = `user-${Date.now()}-${streamSeq}`
     const assistantTurnId = `assistant-${Date.now()}-${streamSeq}`
 
@@ -464,7 +521,7 @@ export const RagChatPanel: React.FC = () => {
       activeRepoIdRef.current === targetRepoId
 
     try {
-      const resp = await fetch('/api/v1/chat/stream', {
+      const resp = await authFetch('/api/v1/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -489,6 +546,7 @@ export const RagChatPanel: React.FC = () => {
       streamReaderRef.current = reader
       const decoder = new TextDecoder()
       let buffer = ''
+      let completed = false
 
       const applyEvent = (rawEvent: string) => {
         if (!isStillCurrentStream()) return
@@ -518,16 +576,17 @@ export const RagChatPanel: React.FC = () => {
                     abstained: payload.abstained,
                     sources: payload.sources || [],
                   }
-                : t
-            )
+                : t,
+            ),
           )
         } else if (eventName === 'token') {
           setTurns((prev) =>
             prev.map((t) =>
-              t.id === assistantTurnId ? { ...t, content: t.content + (payload.token || '') } : t
-            )
+              t.id === assistantTurnId ? { ...t, content: t.content + (payload.token || '') } : t,
+            ),
           )
         } else if (eventName === 'done') {
+          completed = true
           const isAbstained = Boolean(payload.abstained || payload.grounded === false)
           if (!isAbstained && payload.conversation_id) {
             conversationIdRef.current = payload.conversation_id
@@ -541,13 +600,18 @@ export const RagChatPanel: React.FC = () => {
                     content: payload.answer || t.content,
                     model_name: payload.model_name,
                     latency_ms: payload.latency_ms,
-                    grounded: !isAbstained,
+                    grounded:
+                      payload.grounded === true
+                        ? true
+                        : payload.grounded === false
+                          ? false
+                          : undefined,
                     abstained: isAbstained,
                     rejected_citations: payload.rejected_citations || [],
                     sources: payload.sources || t.sources || [],
                   }
-                : t
-            )
+                : t,
+            ),
           )
           if (!isAbstained) {
             loadConversations(targetRepoId)
@@ -567,6 +631,7 @@ export const RagChatPanel: React.FC = () => {
         }
         if (done) break
         buffer += decoder.decode(value, { stream: true })
+        buffer = buffer.replace(/\r\n/g, '\n')
         let boundary = buffer.indexOf('\n\n')
         while (boundary !== -1) {
           const frame = buffer.slice(0, boundary).trim()
@@ -575,21 +640,30 @@ export const RagChatPanel: React.FC = () => {
           boundary = buffer.indexOf('\n\n')
         }
       }
+      buffer += decoder.decode()
       const trailing = buffer.trim()
       if (trailing) {
         applyEvent(trailing)
       }
+      if (!completed && isStillCurrentStream())
+        throw new Error(
+          'Response interrupted before completion. Review saved history before retrying.',
+        )
     } catch (err) {
       if (!isAbortError(err) && isStillCurrentStream()) {
         const message = err instanceof Error ? err.message : String(err)
         setError(message)
+        setQuestion(trimmed)
+        setTurns((prev) =>
+          prev.map((t) => (t.id === assistantTurnId ? { ...t, interrupted: true } : t)),
+        )
         setTurns((prev) => prev.filter((t) => t.id !== assistantTurnId || t.content.length > 0))
       }
     } finally {
       if (streamAbortRef.current === controller) {
         streamAbortRef.current = null
       }
-      streamReaderRef.current = null
+      if (streamSeqRef.current === streamSeq) streamReaderRef.current = null
       if (isMountedRef.current && streamSeqRef.current === streamSeq) {
         setStreaming(false)
       }
@@ -597,7 +671,7 @@ export const RagChatPanel: React.FC = () => {
   }
 
   return (
-    <section className="rounded-xl border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900 p-6 shadow-sm space-y-5">
+    <section className="rag-chat rounded-xl border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900 p-6 shadow-sm space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200 dark:border-surface-800 pb-4">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-brand-100 dark:bg-brand-950 flex items-center justify-center">
@@ -605,10 +679,10 @@ export const RagChatPanel: React.FC = () => {
           </div>
           <div>
             <h3 className="text-md font-semibold text-surface-900 dark:text-surface-50">
-              Phase 5 — Codebase RAG Q&A
+              Codebase conversation
             </h3>
             <p className="text-xs text-surface-400">
-              Ask natural-language questions backed by local ChromaDB retrieval & Ollama streaming.
+              Ask about this repository and inspect the source behind each answer.
             </p>
           </div>
         </div>
@@ -647,11 +721,12 @@ export const RagChatPanel: React.FC = () => {
         <select
           id="rag-repo-select"
           value={selectedRepoId}
+          disabled={lockRepository}
           onChange={(e) => handleRepositoryChange(e.target.value)}
           className="flex-1 min-w-[220px] rounded-lg border border-surface-300 dark:border-surface-700 bg-surface-50 dark:bg-surface-950 px-3 py-1.5 text-sm text-surface-900 dark:text-surface-100"
         >
-          {repos.length === 0 ? (
-            <option value="">No repositories connected yet</option>
+          {!selectedRepoId ? (
+            <option value="">{lockRepository ? 'Repository unavailable' : 'No repositories connected yet'}</option>
           ) : (
             repos.map((r) => (
               <option key={r.id} value={r.id}>
@@ -662,18 +737,20 @@ export const RagChatPanel: React.FC = () => {
           )}
         </select>
 
-        {selectedRepo && selectedRepo.status === 'ready' && selectedRepo.embedding_status !== 'ready' && (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={handleSyncEmbeddings}
-            disabled={syncingEmbeddings}
-            className="text-xs py-1.5 px-3 gap-1.5"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            {syncingEmbeddings ? 'Embedding...' : 'Generate Embeddings'}
-          </Button>
-        )}
+        {selectedRepo &&
+          selectedRepo.status === 'ready' &&
+          selectedRepo.embedding_status !== 'ready' && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleSyncEmbeddings}
+              disabled={syncingEmbeddings}
+              className="text-xs py-1.5 px-3 gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {syncingEmbeddings ? 'Embedding...' : 'Generate Embeddings'}
+            </Button>
+          )}
       </div>
 
       {/* Saved conversations list scoped to the active repository */}
@@ -733,9 +810,7 @@ export const RagChatPanel: React.FC = () => {
                     <span className="truncate max-w-[220px]" title={conv.title}>
                       {conv.title}
                     </span>
-                    <span className="text-[10px] opacity-65 font-mono">
-                      ({conv.message_count})
-                    </span>
+                    <span className="text-[10px] opacity-65 font-mono">({conv.message_count})</span>
                     <button
                       type="button"
                       onClick={(e) => handleDeleteConversation(conv.id, e)}
@@ -767,7 +842,14 @@ export const RagChatPanel: React.FC = () => {
 
       {/* Conversation turns */}
       {turns.length > 0 && (
-        <div className="space-y-4 max-h-[520px] overflow-y-auto pr-1">
+        <div
+          ref={transcriptRef}
+          onScroll={(e) => {
+            const el = e.currentTarget
+            followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 70
+          }}
+          className="chat-transcript space-y-4 max-h-[520px] overflow-y-auto pr-1"
+        >
           {turns.map((turn) => {
             const citedSources = (turn.sources || []).filter((s) => s.cited_in_answer)
             const uncitedSources = (turn.sources || []).filter((s) => !s.cited_in_answer)
@@ -776,6 +858,7 @@ export const RagChatPanel: React.FC = () => {
             return (
               <div
                 key={turn.id}
+                data-role={turn.role}
                 className={`rounded-lg p-4 text-sm ${
                   turn.role === 'user'
                     ? 'bg-brand-50 dark:bg-brand-950/30 border border-brand-200 dark:border-brand-900/50 ml-8'
@@ -803,7 +886,17 @@ export const RagChatPanel: React.FC = () => {
                 </div>
 
                 <div className="whitespace-pre-wrap text-surface-800 dark:text-surface-100 leading-relaxed">
-                  {turn.content || (streaming && turn.role === 'assistant' ? 'Thinking...' : '')}
+                  <ResponseText
+                    content={
+                      turn.content || (streaming && turn.role === 'assistant' ? 'Thinking...' : '')
+                    }
+                  />
+                  {turn.interrupted && (
+                    <p role="status">Response interrupted. Partial text may be incomplete.</p>
+                  )}
+                  {turn.role === 'assistant' && turn.grounded === undefined && (
+                    <small>Grounding status not recorded.</small>
+                  )}
                 </div>
 
                 {turn.rejected_citations && turn.rejected_citations.length > 0 && (
@@ -836,7 +929,9 @@ export const RagChatPanel: React.FC = () => {
                                 <span>
                                   {src.file_path}:{src.start_line}-{src.end_line}
                                 </span>
-                                <span className="opacity-70">({src.similarity_score.toFixed(2)})</span>
+                                <span className="opacity-70">
+                                  ({src.similarity_score.toFixed(2)})
+                                </span>
                                 {src.included_in_prompt === true && (
                                   <span className="ml-1 rounded bg-green-200/70 dark:bg-green-900/60 px-1 text-[10px]">
                                     prompt-included
@@ -869,7 +964,9 @@ export const RagChatPanel: React.FC = () => {
                                 <span>
                                   {src.file_path}:{src.start_line}-{src.end_line}
                                 </span>
-                                <span className="opacity-65">({src.similarity_score.toFixed(2)})</span>
+                                <span className="opacity-65">
+                                  ({src.similarity_score.toFixed(2)})
+                                </span>
                                 {src.included_in_prompt === true ? (
                                   <span className="ml-1 rounded bg-surface-100 dark:bg-surface-800 px-1 text-[10px] opacity-80">
                                     included in prompt
@@ -892,14 +989,23 @@ export const RagChatPanel: React.FC = () => {
 
                     {turn.sources.map((src) => {
                       const key = `${turn.id}-${src.rank}-${src.file_path}`
-                      if (expandedSnippetKey !== key || !src.snippet) return null
+                      if (expandedSnippetKey !== key) return null
                       return (
-                        <pre
-                          key={`${key}-pre`}
-                          className="rounded-md border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900 p-3 text-xs font-mono overflow-x-auto text-surface-800 dark:text-surface-200"
-                        >
-                          {src.snippet}
-                        </pre>
+                        <div key={`${key}-pre`}>
+                          {onSource && (
+                            <button
+                              type="button"
+                              className="open-source"
+                              onClick={() => onSource(selectedRepoId, src)}
+                            >
+                              Open {src.file_path}:{src.start_line}–{src.end_line} in Code Explorer
+                            </button>
+                          )}
+                          <pre className="rounded-md border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900 p-3 text-xs font-mono overflow-x-auto text-surface-800 dark:text-surface-200">
+                            {src.snippet ||
+                              'Snippet unavailable. Open the source file to inspect this reference.'}
+                          </pre>
+                        </div>
                       )
                     })}
                   </div>
@@ -910,10 +1016,50 @@ export const RagChatPanel: React.FC = () => {
         </div>
       )}
 
+      {!turns.length && (
+        <div className="chat-suggestions">
+          <h2>Start with a question</h2>
+          {[
+            'Where does execution start?',
+            'How is configuration loaded?',
+            'Which modules handle errors?',
+          ].map((q) => (
+            <button type="button" key={q} onClick={() => setQuestion(q)}>
+              {q}
+            </button>
+          ))}
+        </div>
+      )}
+      {streaming && (
+        <button
+          className="stop-generation"
+          type="button"
+          onClick={() => {
+            streamSeqRef.current += 1
+            streamAbortRef.current?.abort()
+            streamAbortRef.current = null
+            void streamReaderRef.current?.cancel().catch(() => {})
+            setStreaming(false)
+            setTurns((prev) =>
+              prev.map((t, i) => (i === prev.length - 1 ? { ...t, interrupted: true } : t)),
+            )
+          }}
+        >
+          Stop Generation
+        </button>
+      )}
       {/* Ask input form */}
-      <form onSubmit={handleAsk} className="flex gap-2">
-        <input
-          type="text"
+      <form onSubmit={handleAsk} className="chat-composer flex gap-2">
+        <textarea
+          aria-label="Message"
+          rows={3}
+          maxLength={4000}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              e.currentTarget.form?.requestSubmit()
+            }
+          }}
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           placeholder="Ask about the codebase (e.g., How does FastAPI handle dependency injection?)"
@@ -934,3 +1080,35 @@ export const RagChatPanel: React.FC = () => {
 }
 
 export default RagChatPanel
+function ResponseText({ content }: { content: string }) {
+  const parts = content.split(/(```[\s\S]*?(?:```|$))/g)
+  const extensions: Record<string, string> = {
+    python: 'py',
+    javascript: 'js',
+    typescript: 'ts',
+    java: 'java',
+    go: 'go',
+    c: 'c',
+    cpp: 'cpp',
+    py: 'py',
+    js: 'js',
+    ts: 'ts',
+  }
+  return (
+    <>
+      {parts.map((part, i) => {
+        if (!part.startsWith('```')) return <React.Fragment key={i}>{part}</React.Fragment>
+        const newline = part.indexOf('\n')
+        const language = part.slice(3, newline < 0 ? undefined : newline).trim()
+        const code = newline < 0 ? '' : part.slice(newline + 1).replace(/```$/, '')
+        return (
+          <CodePreview
+            key={i}
+            path={'response.' + (extensions[language] || 'txt')}
+            content={code}
+          />
+        )
+      })}
+    </>
+  )
+}

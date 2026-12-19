@@ -4,7 +4,7 @@ RepoMind can run on a developer computer or on a server people can reach. Docker
 
 ## Current public-access boundary
 
-The app does not have user authentication or per-user repository isolation yet (Phase 9 is still planned). The API currently allows repository, conversation, and agent-run actions without a sign-in. Keep the Compose ports on loopback and use RepoMind only for trusted local development or behind a private access gateway. Do not publish an unrestricted URL for anonymous visitors until authentication, authorization, rate limits, and data isolation are implemented and reviewed. A private resume demo can be shared with invited reviewers through an access gateway.
+JWT authentication, per-user ownership, and Phase 11 rate-limiting/API hardening are implemented. Keep Compose mappings on loopback and use a TLS reverse proxy or private authenticated gateway for internet-facing exposure; configure trusted proxies (`RATE_LIMIT_TRUST_PROXY_HEADERS` / `RATE_LIMIT_TRUSTED_PROXIES`), `EXPOSE_API_DOCS=false`, and `EXPOSE_DETAILED_HEALTH=false` in production. [API Reference & Security](api/API_REFERENCE_AND_SECURITY.md)
 
 The browser uses one origin: Nginx serves the React app and forwards `/api/*` to FastAPI. PostgreSQL, ChromaDB files, and Ollama stay behind the app network. The Ollama API has no authentication configured by RepoMind today; use private networking or a VPN to reach a remote Ollama host. Do not put Ollama directly on a public IP or rely on CORS as a security boundary.
 
@@ -24,7 +24,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 py -c "import base64,secrets; print('SECRET_KEY='+secrets.token_hex(32)); print('GITHUB_TOKEN_ENCRYPTION_KEY='+base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
 ```
 
-For a new installation, set a unique URL-safe `POSTGRES_PASSWORD` in `.env` and replace the matching `CHANGE_ME` fields with the two generated keys. Preserve existing installations' credentials. Keep `.env` private. If the `py` launcher is unavailable, use `python` on Windows or `python3` on macOS/Linux.
+For a new installation, set a unique URL-safe `POSTGRES_PASSWORD` in `.env` and replace the matching `CHANGE_ME` fields with the two generated keys. Preserve existing installations' credentials. Keep `.env` private. If the `py` launcher is unavailable, use `python` on Windows or `python3` on macOS/Linux. (If an older local `.env` defines `OLLAMA_BASE_URL=http://localhost:11434` for native host runs without `COMPOSE_OLLAMA_BASE_URL=http://ollama:11434`, add `COMPOSE_OLLAMA_BASE_URL=http://ollama:11434` as shown in `.env.example` before starting `--profile local-ollama`.)
 
 Start the app and the optional Ollama model service:
 
@@ -39,7 +39,7 @@ The pull service exits after downloading the configured model (`qwen2.5:3b` by d
 - API health: [http://localhost:8080/api/v1/health](http://localhost:8080/api/v1/health)
 - API docs: [http://localhost:8080/api/docs](http://localhost:8080/api/docs)
 
-The first repository embedding downloads `BAAI/bge-small-en-v1.5` into a persistent cache volume. Ollama model files, embedding files, PostgreSQL data, and ChromaDB data are stored in named Docker volumes.
+The first repository embedding downloads `BAAI/bge-small-en-v1.5` into the persistent `/var/cache/repomind/models` volume (`EMBEDDING_CACHE_DIR` and `HF_HOME=/var/cache/repomind/models/hf`). Ollama model files, embedding files, PostgreSQL data, and ChromaDB data are stored in named Docker volumes.
 
 Useful commands:
 
@@ -55,7 +55,7 @@ docker compose down
 
 ### Use Ollama installed on the host or on another server
 
-Skip the profile and set `COMPOSE_OLLAMA_BASE_URL` in `.env` to a URL the backend container can reach. For example, Docker Desktop can use `http://host.docker.internal:11434` for a host Ollama service. A remote service should use a private address reachable over a VPN or private network. The Ollama service does not publish a port in this Compose file.
+Skip the profile and set `OLLAMA_BASE_URL` in `.env` (or set `COMPOSE_OLLAMA_BASE_URL` if keeping `OLLAMA_BASE_URL=http://localhost:11434` for native runs) to a URL the backend container can reach. For example, Docker Desktop can use `http://host.docker.internal:11434` for a host Ollama service. A remote service should use a private address reachable over a VPN or private network. The Ollama service does not publish a port in this Compose file.
 
 To start the app without a local model service:
 
@@ -69,12 +69,12 @@ The repository browser and storage-backed features can still run. Chat and agent
 
 ### Recommended first live host: one VM with Compose
 
-For a small personal deployment, use a Linux VM with enough memory for Python, CPU embeddings, and the selected Ollama model. Run this Compose stack on the VM, keep its published ports on `127.0.0.1`, and put host Nginx or Caddy in front of the frontend on port `8080`. Use a durable disk for `postgres_data` and `chroma_data`; back them up separately. If inference is too heavy for this VM, run Ollama on another private server and set `COMPOSE_OLLAMA_BASE_URL` to that private endpoint.
+For a small personal deployment, use a Linux VM with enough memory for Python, CPU embeddings, and the selected Ollama model. Run this Compose stack on the VM, keep its published ports on `127.0.0.1`, and put host Nginx or Caddy in front of the frontend on port `8080`. Use a durable disk for `postgres_data` and `chroma_data`; back them up separately. If inference is too heavy for this VM, run Ollama on another private server and set `OLLAMA_BASE_URL` to that private endpoint.
 
 On the server:
 
 1. Install Docker Engine and Compose, clone the repository, and copy `deploy/.env.production.example` to `.env`.
-2. Set unique secrets, a long URL-safe PostgreSQL password, `ENVIRONMENT=production`, `DEBUG=false`, the public domain, and the permitted CORS origin. Set `COMPOSE_OLLAMA_BASE_URL` to the private Ollama endpoint.
+2. Set unique secrets, a long URL-safe PostgreSQL password, `ENVIRONMENT=production`, `DEBUG=false`, the public domain, and the permitted CORS origin. Set `OLLAMA_BASE_URL` to the private Ollama endpoint (Docker Compose honors `OLLAMA_BASE_URL` directly unless `COMPOSE_OLLAMA_BASE_URL` overrides it).
 3. Keep the Compose port bindings on `127.0.0.1`. Allow inbound traffic to ports 80 and 443 only; do not open 5432, 8000, or 11434 on the server firewall.
 4. Start with `docker compose up --build -d`. The backend container applies Alembic migrations before starting FastAPI.
 5. Configure host Nginx using [`deploy/nginx/repomind.conf.example`](../deploy/nginx/repomind.conf.example), replace the example domain and certificate paths, and reload Nginx.
@@ -86,7 +86,7 @@ Keep one backend instance and one worker for this version. Repository and infere
 
 Platforms such as Render can build the Dockerfiles and provide public web URLs. A split deployment uses a backend web service, a frontend web service, and a managed PostgreSQL database:
 
-> The example below is a topology guide, not a recommendation to expose the current unauthenticated API. A public backend service can be called directly by anyone even if the frontend has a login or CORS restriction. Add authentication or a private authenticated gateway first. Render documents that free web services cannot receive private-network traffic, so use a deployment option with private backend networking for a protected multi-service setup.
+> The topology below assumes private backend networking. Keep the backend behind the frontend proxy or an authenticated gateway so direct public access cannot bypass gateway policy. Preserve SSE proxy behavior and review public endpoints before release.
 
 - Backend service: Docker root directory `backend`; expose the platform-provided `PORT`; set the production backend and database variables. The entrypoint runs migrations before serving.
 - Frontend service: Docker root directory `frontend`; set `NGINX_PORT` to the platform's assigned port (Render's default is `10000`) and `BACKEND_URL` to the backend's HTTPS URL. Set `CORS_ORIGINS` on the backend to the frontend's exact origin.
@@ -104,13 +104,13 @@ Compose is suitable for a VM or a platform that supports Docker Compose as a uni
 
 - The backend image uses Python 3.11, CPU-only PyTorch, and a non-root runtime user. The build installs Git because repository operations use the Git CLI.
 - The container runs one Uvicorn worker and applies migrations at startup. Check `docker compose logs -f backend` after an upgrade; a failed migration prevents the API from starting.
-- For a hosted platform, the container honors `PORT` when present. Configure the provider's health check as `/api/v1/health/ping`.
+- For a hosted platform, the container and built-in Docker `HEALTHCHECK` honor `PORT` when present (falling back to `BACKEND_PORT` or `8000` over `127.0.0.1`). Configure the provider's health check as `/api/v1/health/ping`.
 - The initial image is large because CPU PyTorch, ChromaDB, and Tree-sitter packages are included. Expect a larger image, slower first build, and more memory demand than a small CRUD API.
 
 ### Frontend and Nginx
 
 - The frontend Dockerfile builds the React/Vite files and serves them with Nginx. `BACKEND_URL` selects the backend proxy target and `NGINX_PORT` selects the listening port.
-- The Nginx proxy forwards the API and disables response buffering so chat and agent server-sent events arrive as they are generated.
+- The Nginx proxy suppresses `Server` version tokens (`server_tokens off`), applies `X-Frame-Options`, `X-Content-Type-Options`, and `Referrer-Policy` headers on both document and `/assets/` responses, forwards `/api/` traffic, and disables response buffering (`proxy_buffering off`, `X-Accel-Buffering no`) so chat and agent server-sent events arrive as they are generated.
 - For a public deployment, terminate HTTPS at a managed platform or at host Nginx/Caddy. Keep the app container's published frontend port bound to loopback when using a host reverse proxy.
 
 ### PostgreSQL
@@ -152,7 +152,8 @@ Required production values include:
 - `POSTGRES_PASSWORD`, or managed database URLs. Use letters/digits or URL-encode reserved characters in connection URLs.
 - `DATABASE_URL` for asyncpg and `DATABASE_URL_SYNC` for Alembic/psycopg2.
 - `FRONTEND_URL`, `CORS_ORIGINS`, `OLLAMA_BASE_URL`, and `OLLAMA_MODEL` for the deployed topology.
-- `CHROMA_PERSIST_DIR` and `EMBEDDING_CACHE_DIR` set to writable durable paths when not using Compose defaults.
+- `EXPOSE_API_DOCS=false`, `EXPOSE_DETAILED_HEALTH=false`, and `RATE_LIMIT_ENABLED=true` (configure `RATE_LIMIT_TRUST_PROXY_HEADERS=true` and `RATE_LIMIT_TRUSTED_PROXIES` strictly to the Nginx/reverse-proxy hops in front of FastAPI).
+- `CHROMA_PERSIST_DIR`, `EMBEDDING_CACHE_DIR`, and `HF_HOME` set to writable durable paths when not using Compose defaults.
 
 Do not put secrets in Vite variables or Docker build arguments: browser variables become public in the built JavaScript. Keep model credentials and database URLs on backend services only.
 
@@ -166,4 +167,4 @@ Set `ENVIRONMENT=production` and `LOG_LEVEL=INFO`. RepoMind emits structured JSO
 
 ## Before sharing a public resume link
 
-The Docker and hosting setup can create a live URL, but the current app is not ready for unrestricted public use because authentication and user-level data isolation have not been completed. Finish those controls first, then use a persistent database and ChromaDB disk, private inference networking, HTTPS, backups, rate limits, and monitoring. Until then, a private invite-only gateway is suitable for a controlled demo.
+Before unrestricted public use, verify rate limits, private inference networking, HTTPS, persistent PostgreSQL and Chroma storage, backups and monitoring. Use a private invite-only gateway for a controlled demo.

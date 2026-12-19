@@ -10,8 +10,10 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user
 from app.database.session import get_db
 from app.embeddings.embedding_service import EmbeddingError
+from app.models.user import User
 from app.schemas.code_unit import (
     CodeUnitListResponse,
     RepositoryAnalysisSummaryResponse,
@@ -21,6 +23,7 @@ from app.schemas.embedding import (
     RepositoryEmbeddingStatusResponse,
     RepositoryEmbeddingSyncResponse,
 )
+from app.schemas.error import error_responses
 from app.schemas.repository import (
     RepositoryConnectRequest,
     RepositoryFileContentResponse,
@@ -28,6 +31,7 @@ from app.schemas.repository import (
     RepositoryStatusResponse,
     RepositoryTreeResponse,
 )
+from app.security.rate_limit import rate_limit_authenticated
 from app.services.code_intelligence_service import CodeIntelligenceService
 from app.services.concurrency import (
     RepositoryBusyError,
@@ -48,6 +52,8 @@ router = APIRouter()
     "/connect",
     response_model=RepositoryResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_authenticated("repo_write", mode="write"))],
+    responses=error_responses(400, 401, 403, 404, 409, 429, 502, include_validation=True),
     summary="Connect a GitHub repository",
     description=(
         "Validates the GitHub URL with SSRF checks, queries GitHub metadata, "
@@ -58,12 +64,14 @@ async def connect_repository(
     payload: RepositoryConnectRequest,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     repo = await RepositoryService.connect_repository(
         url=payload.url,
         token=payload.token,
         background_tasks=background_tasks,
         db=db,
+        user_id=current_user.id,
     )
     return to_repository_response(repo)
 
@@ -71,31 +79,48 @@ async def connect_repository(
 @router.get(
     "",
     response_model=List[RepositoryResponse],
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 429),
     summary="List all connected repositories",
 )
-async def list_repositories(db: AsyncSession = Depends(get_db)):
-    repos = await RepositoryService.list_repositories(db)
+async def list_repositories(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    repos = await RepositoryService.list_repositories(db, user_id=current_user.id)
     return [to_repository_response(r) for r in repos]
 
 
 @router.get(
     "/{repo_id}",
     response_model=RepositoryResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 404, 429, include_validation=True),
     summary="Get repository details",
 )
-async def get_repository(repo_id: UUID, db: AsyncSession = Depends(get_db)):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+async def get_repository(
+    repo_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     return to_repository_response(repo)
 
 
 @router.get(
     "/{repo_id}/status",
     response_model=RepositoryStatusResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 404, 429, include_validation=True),
     summary="Poll repository ingestion progress",
     description="Provides real-time ingestion state and file progress counts.",
 )
-async def get_repository_status(repo_id: UUID, db: AsyncSession = Depends(get_db)):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+async def get_repository_status(
+    repo_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     pct = 0.0
     if repo.total_files > 0:
         pct = round((repo.processed_files / repo.total_files) * 100.0, 1)
@@ -114,12 +139,18 @@ async def get_repository_status(repo_id: UUID, db: AsyncSession = Depends(get_db
 @router.get(
     "/{repo_id}/tree",
     response_model=RepositoryTreeResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 404, 429, include_validation=True),
     summary="Get repository file tree",
     description="Returns the ingested file hierarchy for the repository.",
 )
-async def get_repository_tree(repo_id: UUID, db: AsyncSession = Depends(get_db)):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
-    files = await RepositoryService.get_repository_tree(repo_id, db)
+async def get_repository_tree(
+    repo_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
+    files = await RepositoryService.get_repository_tree(repo_id, db, user_id=current_user.id)
     return RepositoryTreeResponse(
         repository_id=repo.id,
         full_name=repo.full_name,
@@ -132,6 +163,8 @@ async def get_repository_tree(repo_id: UUID, db: AsyncSession = Depends(get_db))
 @router.get(
     "/{repo_id}/files/{file_path:path}",
     response_model=RepositoryFileContentResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(400, 401, 403, 404, 429, include_validation=True),
     summary="Get repository file content",
     description="Returns file details and source content for code exploration.",
 )
@@ -139,38 +172,50 @@ async def get_file_content(
     repo_id: UUID,
     file_path: str,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    repo_file = await RepositoryService.get_file_content(repo_id, file_path, db)
+    repo_file = await RepositoryService.get_file_content(
+        repo_id, file_path, db, user_id=current_user.id
+    )
     return repo_file
 
 
 @router.get(
     "/{repo_id}/analysis",
     response_model=RepositoryAnalysisSummaryResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 404, 429, include_validation=True),
     summary="Get repository code intelligence summary",
     description="Returns parsed file counts, language distribution, and extracted code unit statistics.",
 )
-async def get_repository_analysis(repo_id: UUID, db: AsyncSession = Depends(get_db)):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+async def get_repository_analysis(
+    repo_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     return await CodeIntelligenceService.get_analysis_summary(repo_id, repo, db)
 
 
 @router.get(
     "/{repo_id}/code-units",
     response_model=CodeUnitListResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 404, 429, include_validation=True),
     summary="List extracted code units",
     description="Returns AST code units (functions, classes, methods, imports, docstrings) stored for the repository.",
 )
 async def list_repository_code_units(
     repo_id: UUID,
-    language: Optional[str] = Query(None, description="Filter by language (python, javascript, typescript, java, go, c, cpp)"),
-    unit_type: Optional[str] = Query(None, description="Filter by unit type (function, class, method, import, docstring)"),
-    file_path: Optional[str] = Query(None, description="Filter by exact repository-relative file path"),
+    language: Optional[str] = Query(None, max_length=32, description="Filter by language (python, javascript, typescript, java, go, c, cpp)"),
+    unit_type: Optional[str] = Query(None, max_length=32, description="Filter by unit type (function, class, method, import, docstring)"),
+    file_path: Optional[str] = Query(None, max_length=1024, description="Filter by exact repository-relative file path"),
     limit: int = Query(200, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=100000),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     result = await CodeIntelligenceService.get_repository_code_units(
         repo_id=repo_id,
         db=db,
@@ -191,6 +236,8 @@ async def list_repository_code_units(
 @router.post(
     "/{repo_id}/analyze",
     response_model=RepositoryAnalysisSummaryResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_write", mode="write"))],
+    responses=error_responses(401, 403, 404, 409, 429, include_validation=True),
     summary="Re-run incremental code intelligence analysis",
     description="Re-runs incremental Tree-sitter parsing (skipping unchanged file hashes unless force=true). Returns 409 if ingestion, analysis, embedding, or deletion is active.",
 )
@@ -198,10 +245,13 @@ async def analyze_repository(
     repo_id: UUID,
     force: bool = Query(False, description="Force re-parsing even if SHA-256 file hash matches"),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     try:
-        return await CodeIntelligenceService.analyze_repository_locked(repo=repo, db=db, force=force)
+        return await CodeIntelligenceService.analyze_repository_locked(
+            repo=repo, db=db, force=force, user_id=current_user.id
+        )
     except RepositoryNotFoundError as nf_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(nf_err))
     except RepositoryBusyError as busy_err:
@@ -211,14 +261,17 @@ async def analyze_repository(
 @router.get(
     "/{repo_id}/embeddings",
     response_model=RepositoryEmbeddingStatusResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_read", mode="read"))],
+    responses=error_responses(401, 403, 404, 429, 503, include_validation=True),
     summary="Get repository embedding & vector store status",
     description="Returns PostgreSQL embedding progress counts and persisted ChromaDB vector count without loading ML weights.",
 )
 async def get_repository_embeddings_status(
     repo_id: UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     try:
         return await VectorIndexingService.get_embedding_status(repo=repo, db=db)
     except VectorStoreError:
@@ -231,6 +284,8 @@ async def get_repository_embeddings_status(
 @router.post(
     "/{repo_id}/embeddings",
     response_model=RepositoryEmbeddingSyncResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_write", mode="write"))],
+    responses=error_responses(400, 401, 403, 404, 409, 429, 503, include_validation=True),
     summary="Synchronize code-unit embeddings into ChromaDB",
     description=(
         "Explicitly generates/updates vector embeddings for eligible parsed CodeUnits using incremental "
@@ -242,13 +297,15 @@ async def sync_repository_embeddings(
     repo_id: UUID,
     force: bool = Query(False, description="Force re-embedding even when file_hash and model match"),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     try:
         return await VectorIndexingService.sync_repository_embeddings(
             repo=repo,
             db=db,
             force=force,
+            user_id=current_user.id,
         )
     except RepositoryNotFoundError as nf_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(nf_err))
@@ -266,16 +323,21 @@ async def sync_repository_embeddings(
 @router.delete(
     "/{repo_id}/embeddings",
     response_model=RepositoryEmbeddingDeleteResponse,
+    dependencies=[Depends(rate_limit_authenticated("repo_write", mode="write"))],
+    responses=error_responses(401, 403, 404, 409, 429, 503, include_validation=True),
     summary="Clear persisted ChromaDB vectors for a repository",
     description="Deletes the repository vector collection in ChromaDB and resets CodeUnit embedding state without deleting parsed CodeUnits.",
 )
 async def delete_repository_embeddings(
     repo_id: UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    repo = await RepositoryService.get_repository_by_id(repo_id, db)
+    repo = await RepositoryService.get_repository_by_id(repo_id, db, user_id=current_user.id)
     try:
-        return await VectorIndexingService.clear_repository_embeddings(repo=repo, db=db)
+        return await VectorIndexingService.clear_repository_embeddings(
+            repo=repo, db=db, user_id=current_user.id
+        )
     except RepositoryNotFoundError as nf_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(nf_err))
     except RepositoryBusyError as busy_err:
@@ -290,15 +352,21 @@ async def delete_repository_embeddings(
 @router.delete(
     "/{repo_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_authenticated("repo_write", mode="write"))],
+    responses=error_responses(401, 403, 404, 409, 429, 503, include_validation=True),
     summary="Disconnect a repository",
     description=(
         "Atomically acquires the repository lock, records durable deletion intent, removes persisted ChromaDB vectors, "
         "and deletes PostgreSQL records on success. If ChromaDB cleanup fails, preserves 'delete_failed' state for safe retry."
     ),
 )
-async def disconnect_repository(repo_id: UUID, db: AsyncSession = Depends(get_db)):
+async def disconnect_repository(
+    repo_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     try:
-        await RepositoryService.disconnect_repository(repo_id, db)
+        await RepositoryService.disconnect_repository(repo_id, db, user_id=current_user.id)
         return None
     except RepositoryNotFoundError as nf_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(nf_err))

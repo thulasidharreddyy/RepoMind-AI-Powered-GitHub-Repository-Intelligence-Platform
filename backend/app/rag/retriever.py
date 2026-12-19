@@ -35,6 +35,7 @@ from app.services.concurrency import (
     RepositoryInvalidStateError,
     RepositoryNotFoundError,
     get_repository_lock,
+    run_vector_read,
 )
 from app.vector_store.chroma_store import (
     ChromaVectorStore,
@@ -296,10 +297,12 @@ class CodeRetriever:
         self,
         repo_id: UUID,
         db: AsyncSession,
+        *,
+        user_id: Optional[UUID] = None,
     ) -> Tuple[Repository, int]:
         """
-        Verify repository exists, is not busy/deleting, finished ingestion, and finished
-        embedding initialization before running retrieval.
+        Verify repository exists, belongs to `user_id` when supplied, is not busy/deleting,
+        finished ingestion, and finished embedding initialization before running retrieval.
 
         Returns `(repo, vector_count)`. Repositories that have never been embedded fail
         fast with `RepositoryInvalidStateError` (`HTTP 400`). Repositories with
@@ -307,7 +310,7 @@ class CodeRetriever:
         downstream retrieval/abstention treats them as having zero evidence rather than failing.
         """
         repo = await db.get(Repository, repo_id)
-        if not repo:
+        if not repo or (user_id is not None and repo.user_id != user_id):
             raise RepositoryNotFoundError(f"Repository '{repo_id}' not found.")
 
         if (
@@ -332,7 +335,7 @@ class CodeRetriever:
                 f"Repository status is '{repo.status}'. Repository must finish ingestion ('ready') before querying."
             )
 
-        vector_count = await asyncio.to_thread(self.vector_store.count_vectors, repo.id)
+        vector_count = await run_vector_read(asyncio.to_thread(self.vector_store.count_vectors, repo.id))
         if repo.embedding_status not in {"ready", "partial"} and vector_count == 0:
             raise RepositoryInvalidStateError(
                 "Repository embeddings have not been generated yet. Run POST /api/v1/repositories/{repo_id}/embeddings first."
@@ -380,6 +383,7 @@ class CodeRetriever:
         repo_id: UUID,
         query: str,
         db: AsyncSession,
+        user_id: Optional[UUID] = None,
         top_k: Optional[int] = None,
         language: Optional[str] = None,
         unit_type: Optional[str] = None,
@@ -404,19 +408,24 @@ class CodeRetriever:
             else float(min_similarity)
         )
 
-        repo, vector_count = await self.validate_repository_for_rag(repo_id, db)
+        ret_kwargs: Dict[str, Any] = {}
+        if user_id is not None:
+            ret_kwargs["user_id"] = user_id
+        repo, vector_count = await self.validate_repository_for_rag(repo_id, db, **ret_kwargs)
         if vector_count == 0:
             return repo, [], clean_query
 
-        query_embedding = await self.embedding_service.aembed_query(clean_query)
+        query_embedding = await run_vector_read(self.embedding_service.aembed_query(clean_query))
         where_filter = self._build_where_filter(language=language, unit_type=unit_type)
 
-        raw_hits = await asyncio.to_thread(
-            self.vector_store.query_similar,
-            repo.id,
-            query_embedding,
-            min(max(resolved_top_k * 2, resolved_top_k + 4), 40),
-            where_filter,
+        raw_hits = await run_vector_read(
+            asyncio.to_thread(
+                self.vector_store.query_similar,
+                repo.id,
+                query_embedding,
+                min(max(resolved_top_k * 2, resolved_top_k + 4), 40),
+                where_filter,
+            )
         )
         if not raw_hits:
             return repo, [], clean_query

@@ -26,11 +26,20 @@ class Repository(Base):
     Represents a connected GitHub repository in RepoMind.
     """
     __tablename__ = "repositories"
+    __table_args__ = (
+        UniqueConstraint("user_id", "full_name", name="uq_repositories_user_full_name"),
+    )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     owner = Column(String(100), nullable=False)
     name = Column(String(100), nullable=False)
-    full_name = Column(String(200), nullable=False, unique=True, index=True)
+    full_name = Column(String(200), nullable=False, index=True)
     url = Column(String(500), nullable=False)
     description = Column(Text, nullable=True)
     default_branch = Column(String(100), nullable=False, default="main")
@@ -68,6 +77,7 @@ class Repository(Base):
         nullable=False,
     )
 
+    user = relationship("User", back_populates="repositories", lazy="noload")
     files = relationship(
         "RepositoryFile",
         back_populates="repository",

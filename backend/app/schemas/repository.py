@@ -14,11 +14,14 @@ class RepositoryConnectRequest(BaseModel):
     """Payload for connecting a new repository."""
     url: str = Field(
         ...,
+        min_length=1,
+        max_length=2048,
         description="Public or private GitHub repository URL (e.g. https://github.com/owner/repo)",
         json_schema_extra={"example": "https://github.com/tiangolo/fastapi"},
     )
     token: Optional[str] = Field(
         None,
+        max_length=512,
         description="Optional personal access token (PAT) for authorized private repositories",
         json_schema_extra={"example": "ghp_xxxxxxxxxxxxxxxxxxxx"},
     )
@@ -26,9 +29,24 @@ class RepositoryConnectRequest(BaseModel):
     @field_validator("url")
     @classmethod
     def clean_url(cls, v: str) -> str:
-        if not v or not v.strip():
+        cleaned = (v or "").strip()
+        if not cleaned:
             raise ValueError("URL cannot be empty")
-        return v.strip()
+        if any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("URL contains invalid control characters")
+        return cleaned
+
+    @field_validator("token")
+    @classmethod
+    def clean_token(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("Token contains invalid control characters")
+        return cleaned
 
 
 class RepositoryFileResponse(BaseModel):

@@ -74,9 +74,10 @@ from tests.integration.conftest import TEST_SYNC_URL, TestSessionLocal, test_eng
 pytestmark = pytest.mark.integration
 
 
-def _make_repo(slug: str) -> Repository:
+def _make_repo(slug: str, user_id=None) -> Repository:
     uid = f"{slug}-{uuid.uuid4().hex[:6]}"
     return Repository(
+        user_id=user_id,
         owner="p6-audit",
         name=slug,
         full_name=f"p6-audit/{uid}",
@@ -141,8 +142,8 @@ async def _seed_and_index(db_session, repo: Repository, emb_svc: EmbeddingServic
 
 
 @pytest.mark.asyncio
-async def test_a1_a2_a4_pg_persistence_and_grounding_states(client, db_session, tmp_path):
-    repo = _make_repo("a124-pg")
+async def test_a1_a2_a4_pg_persistence_and_grounding_states(client, db_session, test_user, tmp_path):
+    repo = _make_repo("a124-pg", user_id=test_user.id)
     emb_svc = EmbeddingService(model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu")
     v_store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma_a124"), anonymized_telemetry=False)
 
@@ -393,7 +394,7 @@ async def test_b1_sse_disconnect_cancels_cleanly_at_all_five_stages(db_session, 
 
 
 @pytest.mark.asyncio
-async def test_b1_b4_early_lifecycle_cancellation_timeouts_and_races(client, db_session, tmp_path, monkeypatch):
+async def test_b1_b4_early_lifecycle_cancellation_timeouts_and_races(client, db_session, test_user, tmp_path, monkeypatch):
     """
     Verify unified B1/B4 run lifecycle, atomic terminal locking, and zero leaked tasks/running rows:
       1. Client disconnect BEFORE run creation -> zero AgentRun rows persisted.
@@ -404,7 +405,7 @@ async def test_b1_b4_early_lifecycle_cancellation_timeouts_and_races(client, db_
       6. Concurrent cancellation fallback vs completion commit -> single terminal outcome wins (`FOR UPDATE`).
     """
     reset_inference_semaphores()
-    repo = _make_repo("b14-early")
+    repo = _make_repo("b14-early", user_id=test_user.id)
     emb_svc = EmbeddingService(model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu")
     v_store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma_b14"), anonymized_telemetry=False)
     retriever = CodeRetriever(embedding_service=emb_svc, vector_store=v_store)
@@ -730,8 +731,8 @@ async def test_b1_b4_early_lifecycle_cancellation_timeouts_and_races(client, db_
 
 
 @pytest.mark.asyncio
-async def test_b2_active_run_deletion_conflict_and_concurrent_completion(client, db_session, tmp_path):
-    repo = _make_repo("b2-del")
+async def test_b2_active_run_deletion_conflict_and_concurrent_completion(client, db_session, test_user, tmp_path):
+    repo = _make_repo("b2-del", user_id=test_user.id)
     emb_svc = EmbeddingService(model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu")
     v_store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma_b2"), anonymized_telemetry=False)
     entered = asyncio.Event()
@@ -806,9 +807,9 @@ async def test_b2_active_run_deletion_conflict_and_concurrent_completion(client,
 
 
 @pytest.mark.asyncio
-async def test_b3_api_agent_and_rag_share_inference_semaphore(client, db_session, tmp_path):
+async def test_b3_api_agent_and_rag_share_inference_semaphore(client, db_session, test_user, tmp_path):
     reset_inference_semaphores()
-    repo = _make_repo("b3-sem")
+    repo = _make_repo("b3-sem", user_id=test_user.id)
     emb_svc = EmbeddingService(model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu")
     v_store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma_b3"), anonymized_telemetry=False)
 
@@ -875,8 +876,8 @@ async def test_b3_api_agent_and_rag_share_inference_semaphore(client, db_session
 
 
 @pytest.mark.asyncio
-async def test_b4_complete_run_timeout_across_stages_and_b5_sanitization(client, db_session, tmp_path, monkeypatch):
-    repo = _make_repo("b45-sec")
+async def test_b4_complete_run_timeout_across_stages_and_b5_sanitization(client, db_session, test_user, tmp_path, monkeypatch):
+    repo = _make_repo("b45-sec", user_id=test_user.id)
     emb_svc = EmbeddingService(model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu")
     v_store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma_b45"), anonymized_telemetry=False)
     retriever = CodeRetriever(embedding_service=emb_svc, vector_store=v_store)
@@ -1256,7 +1257,7 @@ async def test_migration_0008_to_0009_grounding_invariant_and_roundtrip(db_sessi
 
 
 @pytest.mark.asyncio
-async def test_blocker4_repository_deletion_vs_active_agent_execution(client, db_session, tmp_path, monkeypatch):
+async def test_blocker4_repository_deletion_vs_active_agent_execution(client, db_session, test_user, tmp_path, monkeypatch):
     """
     Cross-service PostgreSQL integration verification of Repository deletion vs active Agent execution:
       1. Delete repository while an agent run is actively executing -> 409 Conflict; repo preserved; agent finishes 200.
@@ -1299,10 +1300,10 @@ async def test_blocker4_repository_deletion_vs_active_agent_execution(client, db
     )
     app.dependency_overrides[get_agent_service] = lambda: svc
 
-    repo1 = _make_repo("blk4-r1")
-    repo2 = _make_repo("blk4-r2")
-    repo3 = _make_repo("blk4-r3")
-    repo4 = _make_repo("blk4-r4")
+    repo1 = _make_repo("blk4-r1", user_id=test_user.id)
+    repo2 = _make_repo("blk4-r2", user_id=test_user.id)
+    repo3 = _make_repo("blk4-r3", user_id=test_user.id)
+    repo4 = _make_repo("blk4-r4", user_id=test_user.id)
     for _r in (repo1, repo2, repo3, repo4):
         _r.id = uuid.uuid4()
     cleanup_repo_ids = [repo1.id, repo2.id, repo3.id, repo4.id]
@@ -1462,14 +1463,14 @@ async def test_blocker4_repository_deletion_vs_active_agent_execution(client, db
 
 
 @pytest.mark.asyncio
-async def test_a4_adversarial_persisted_classifications_in_pg(client, db_session, tmp_path):
+async def test_a4_adversarial_persisted_classifications_in_pg(client, db_session, test_user, tmp_path):
     """
     End-to-end PostgreSQL + FastAPI verification asserting the FINAL PERSISTED `AgentRun`
     classification and GET `/api/v1/agents/runs/{run_id}` payload across adversarial
     A4 security/bug bypass attempts vs genuine supported security & bug defects.
     """
     reset_inference_semaphores()
-    repo = _make_repo("a4-adv-pg")
+    repo = _make_repo("a4-adv-pg", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu"
     )
@@ -1547,6 +1548,18 @@ async def test_a4_adversarial_persisted_classifications_in_pg(client, db_session
                 ),
             ),
         ]
+        # Three claims below cite this exact same function, only the SQL is dynamic.
+        mixed_source = (
+            "def mixed_probe(url):\n"
+            "    cursor.execute(f'SELECT * FROM t WHERE id = {url}')\n"
+            "    subprocess.run('echo fixed', shell=True)\n"
+            "    target = '/home'\n"
+            "    return RedirectResponse(target)\n"
+        )
+        custom_files.append(RepositoryFile(
+            repository_id=repo.id, path="app/security/mixed_probe.py", extension=".py",
+            size_bytes=len(mixed_source), is_binary=False, is_ignored=False, content=mixed_source,
+        ))
         for f in custom_files:
             db_session.add(f)
         await db_session.commit()
@@ -1569,6 +1582,7 @@ async def test_a4_adversarial_persisted_classifications_in_pg(client, db_session
             path: f"[{path}:{cu.start_line}-{cu.end_line}]"
             for cu, path in units
         }
+        mixed_span = spans.pop("app/security/mixed_probe.py")
         assert len(spans) == 5
 
         planned_outputs: list[str] = []
@@ -1669,6 +1683,26 @@ async def test_a4_adversarial_persisted_classifications_in_pg(client, db_session
             assert detail["grounded"] is exp_grounded
             assert detail["findings"][0]["category"] == exp_cat
             assert detail["findings"][0]["evidence_verified"] is exp_ver
+
+        planned_outputs.append(
+            f"- [confirmed_defect] mixed_probe allows SQL injection in {mixed_span}.\n"
+            f"- [confirmed_defect] mixed_probe allows open redirect in {mixed_span}.\n"
+            f"- [confirmed_defect] mixed_probe allows command injection in {mixed_span}."
+        )
+        response = await client.post("/api/v1/agents/run", json={
+            "repository_id": str(repo.id), "query": "mixed_probe SQL redirect subprocess", "requested_agent": "security",
+        })
+        assert response.status_code == 200
+        run_id = uuid.UUID(response.json()["run_id"])
+        async with TestSessionLocal() as check:
+            row = await check.get(AgentRun, run_id)
+            detail = await client.get(f"/api/v1/agents/runs/{run_id}")
+            assert detail.status_code == 200
+            for findings in (row.findings_json, detail.json()["findings"]):
+                assert [(item["category"], item["evidence_verified"]) for item in findings] == [
+                    ("confirmed_defect", True), ("potential_issue", False), ("potential_issue", False),
+                ]
+                assert all(item["uncertainty_note"] for item in findings[1:])
     finally:
         app.dependency_overrides.pop(get_agent_service, None)
         db_session.expunge_all()
@@ -1682,7 +1716,7 @@ async def test_a4_adversarial_persisted_classifications_in_pg(client, db_session
 
 @pytest.mark.asyncio
 async def test_b1_comprehensive_sse_lifecycle_and_cancellation_resistant_drain(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """
     Exercises every B1 SSE cleanup path against PostgreSQL:
@@ -1695,7 +1729,7 @@ async def test_b1_comprehensive_sse_lifecycle_and_cancellation_resistant_drain(
           stay retained until background task finishes, then clean to 0!
     """
     reset_inference_semaphores()
-    repo = _make_repo("b1-full-sse")
+    repo = _make_repo("b1-full-sse", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu"
     )
@@ -1943,6 +1977,7 @@ async def test_b1_comprehensive_sse_lifecycle_and_cancellation_resistant_drain(
                 query="find security issues",
                 db=req_db,
                 requested_agent="security",
+                user_id=test_user.id,
             )
         disc_res = [False]
 
@@ -1993,7 +2028,7 @@ async def test_b1_comprehensive_sse_lifecycle_and_cancellation_resistant_drain(
 
 @pytest.mark.asyncio
 async def test_b1_b2_atomic_admission_cap_and_pg_row_lock_contention(
-    client, db_session, tmp_path, monkeypatch
+    client, db_session, test_user, tmp_path, monkeypatch
 ):
     """
     Verify:
@@ -2003,7 +2038,7 @@ async def test_b1_b2_atomic_admission_cap_and_pg_row_lock_contention(
          serializes cleanly against an uncommitted PG row lock on `agent_runs`.
     """
     reset_inference_semaphores()
-    repo = _make_repo("b12-admit-lock")
+    repo = _make_repo("b12-admit-lock", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu"
     )
@@ -2033,13 +2068,13 @@ async def test_b1_b2_atomic_admission_cap_and_pg_row_lock_contention(
 
     orig_validate = retriever.validate_repository_for_rag
 
-    async def _barrier_validate(repo_id_arg, db_arg):
+    async def _barrier_validate(repo_id_arg, db_arg, *, user_id=None):
         nonlocal admitted_count
         admitted_count += 1
         if admitted_count >= 2:
             entered_preflight.set()
         await release_preflight.wait()
-        return await orig_validate(repo_id_arg, db_arg)
+        return await orig_validate(repo_id_arg, db_arg, user_id=user_id)
 
     monkeypatch.setattr(retriever, "validate_repository_for_rag", _barrier_validate)
     monkeypatch.setattr(settings, "agent_max_concurrent_runs", 2)
@@ -2095,7 +2130,7 @@ async def test_b1_b2_atomic_admission_cap_and_pg_row_lock_contention(
 
         async def _delete_while_locked():
             async with TestSessionLocal() as del_db:
-                await AgentService.delete_run(completed_run_id, del_db)
+                await AgentService.delete_run(completed_run_id, del_db, user_id=test_user.id)
 
         del_task = asyncio.create_task(_delete_while_locked())
         await asyncio.sleep(0.1)
@@ -2118,13 +2153,13 @@ async def test_b1_b2_atomic_admission_cap_and_pg_row_lock_contention(
 
 
 @pytest.mark.asyncio
-async def test_a4_audit_eight_probes_persisted_in_pg_and_api(client, db_session, tmp_path):
+async def test_a4_audit_eight_probes_persisted_in_pg_and_api(client, db_session, test_user, tmp_path):
     """
-    End-to-end PostgreSQL + FastAPI persistence check for ALL 8 A4 audit false-positive
-    probes + short-symbol `go` positive open redirect. Asserts final DB rows & `/runs/{id}`.
+    End-to-end PostgreSQL + FastAPI persistence for A4 false-positive probes,
+    including parameter rebinding, and the short-symbol positive control.
     """
     reset_inference_semaphores()
-    repo = _make_repo("a4-probes-pg")
+    repo = _make_repo("a4-probes-pg", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu"
     )
@@ -2258,6 +2293,28 @@ async def test_a4_audit_eight_probes_persisted_in_pg_and_api(client, db_session,
                 ),
             ),
         ]
+        redirect_rebindings = {
+            "go_walrus": '(url := "/home")',
+            "go_loop": 'for url in ("/home",): pass',
+        }
+        for name, write in redirect_rebindings.items():
+            content = (
+                f"def {name}(url, local):\n"
+                "    external = url\n"
+                f"    {write}\n"
+                "    if local:\n"
+                "        return RedirectResponse(url)\n"
+                "    return RedirectResponse(external)\n"
+            )
+            probe_files.append(RepositoryFile(
+                repository_id=repo.id,
+                path=f"app/probes/{name}.py",
+                size_bytes=len(content.encode("utf-8")),
+                extension=".py",
+                is_binary=False,
+                is_ignored=False,
+                content=content,
+            ))
         for f in probe_files:
             db_session.add(f)
         await db_session.commit()
@@ -2277,7 +2334,7 @@ async def test_a4_audit_eight_probes_persisted_in_pg_and_api(client, db_session,
             )
         ).all()
         spans = {path: f"[{path}:{cu.start_line}-{cu.end_line}]" for cu, path in units}
-        assert len(spans) == 9
+        assert len(spans) == 9 + len(redirect_rebindings)
 
         planned: list[str] = []
 
@@ -2306,6 +2363,13 @@ async def test_a4_audit_eight_probes_persisted_in_pg_and_api(client, db_session,
             ("run_safe_cmd subprocess", f"- [confirmed_defect] run_safe_cmd causes command injection via subprocess in {spans['app/probes/sub_default.py']}.", "potential_issue", False, False),
             ("go RedirectResponse", f"- [confirmed_defect] go allows open redirect via RedirectResponse in {spans['app/probes/short_go.py']}.", "confirmed_defect", True, True),
         ]
+        for name in redirect_rebindings:
+            span = spans[f"app/probes/{name}.py"]
+            cases.append((
+                f"{name} RedirectResponse",
+                f"- [confirmed_defect] {name} allows open redirect via `url` on line 5 in {span}.",
+                "potential_issue", False, False,
+            ))
 
         for q_text, ans_md, exp_cat, exp_ver, exp_grounded in cases:
             planned.append(ans_md)
@@ -2322,6 +2386,7 @@ async def test_a4_audit_eight_probes_persisted_in_pg_and_api(client, db_session,
                 assert row.findings_json[0]["evidence_verified"] is exp_ver
             detail = await client.get(f"/api/v1/agents/runs/{run_id}")
             assert detail.status_code == 200
+            assert detail.json()["grounded"] is exp_grounded
             assert detail.json()["findings"][0]["category"] == exp_cat
             assert detail.json()["findings"][0]["evidence_verified"] is exp_ver
     finally:
@@ -2474,14 +2539,14 @@ async def test_b1_in_process_terminal_recovery_retry_and_non_overwrite_in_pg(
 
 
 @pytest.mark.asyncio
-async def test_b1_atomic_admission_slots_and_unconsumed_prepared_streams(client, db_session, tmp_path):
+async def test_b1_atomic_admission_slots_and_unconsumed_prepared_streams(client, db_session, test_user, tmp_path):
     """
     Deterministic verification (without `gc.collect()`) that unconsumed or unstarted
     `PreparedAgentStream` instances release admission slots and repository read leases
     immediately upon explicit close / unstarted `stream.aclose()`, and block late iteration.
     """
     reset_inference_semaphores()
-    repo = _make_repo("b1-unconsumed")
+    repo = _make_repo("b1-unconsumed", user_id=test_user.id)
     emb_svc = EmbeddingService(
         model_name="BAAI/bge-small-en-v1.5", cache_dir=settings.embedding_cache_dir, device="cpu"
     )

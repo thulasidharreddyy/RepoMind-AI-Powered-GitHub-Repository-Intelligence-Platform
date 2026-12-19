@@ -37,7 +37,8 @@ services:
     restart: unless-stopped
     init: true
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       BACKEND_HOST: 0.0.0.0
       BACKEND_PORT: 8000
@@ -45,8 +46,10 @@ services:
       DATABASE_URL_SYNC: postgresql+psycopg2://${POSTGRES_USER:-repomind}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-repomind}
       CHROMA_PERSIST_DIR: /var/lib/repomind/chroma
       EMBEDDING_CACHE_DIR: /var/cache/repomind/models
-      # Separate Compose setting avoids the localhost URL used by native runs.
-      OLLAMA_BASE_URL: ${COMPOSE_OLLAMA_BASE_URL:-http://ollama:11434}
+      HF_HOME: /var/cache/repomind/models/hf
+      # Prefer explicit COMPOSE_OLLAMA_BASE_URL (e.g. host-vs-container override in .env.example),
+      # otherwise honor OLLAMA_BASE_URL (e.g. deploy/.env.production.example) before local default.
+      OLLAMA_BASE_URL: ${COMPOSE_OLLAMA_BASE_URL:-${OLLAMA_BASE_URL:-http://ollama:11434}}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"

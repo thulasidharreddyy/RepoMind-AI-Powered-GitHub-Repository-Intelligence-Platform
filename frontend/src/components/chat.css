@@ -1,0 +1,25 @@
+.chat-page{max-width:1250px;padding:30px clamp(16px,4vw,60px);margin:auto}
+.chat-page h1{margin-bottom:28px}
+.rag-chat{min-width:0}
+.chat-page .rag-chat{border-radius:8px;box-shadow:none}
+.chat-transcript{scrollbar-gutter:stable;overscroll-behavior:contain}
+.chat-transcript>[data-role=user]{margin-left:clamp(20px,13%,140px);border-radius:12px 12px 2px 12px;background:var(--field)}
+.chat-transcript>[data-role=assistant]{margin-right:0;border-left:2px solid var(--signal);border-radius:0 8px 8px 0}
+.chat-transcript [data-role] .code-preview{white-space:normal;margin:14px 0}
+.rag-chat .code-toolbar{overflow-wrap:anywhere}
+.rag-chat .code-scroll{max-height:360px}
+.rag-chat .code-pagination input{width:80px}
+.chat-suggestions{padding:24px 0}
+.chat-suggestions h2{font-size:20px;font-weight:700;letter-spacing:-.6px;margin-bottom:12px}
+.chat-suggestions button{padding:10px 14px;margin:4px;border:1px solid var(--line);border-radius:20px;font-size:12px;color:var(--muted)}
+.chat-suggestions button:hover{color:var(--accent);background:var(--field)}
+.chat-composer{border:1px solid var(--line);padding:8px;background:var(--canvas);border-radius:9px;align-items:end}
+.chat-composer:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.chat-composer textarea{resize:vertical;min-height:70px;max-height:250px;min-width:0;border:0;background:transparent}
+.chat-composer textarea:focus{box-shadow:none;outline:none}
+.stop-generation,.open-source{padding:9px 13px;border:1px solid var(--line);border-radius:6px;font-size:12px;color:var(--accent)}
+.dark .rag-chat .text-surface-400{color:#a8b1bb}
+.rag-chat pre{white-space:pre;max-width:100%}
+.rag-chat [role=button]:focus-visible{outline:2px solid var(--accent)}
+@media(max-width:660px){.rag-chat{padding:14px}.chat-composer{flex-wrap:wrap}.chat-composer textarea{flex-basis:100%}.chat-composer>button{margin-left:auto}.chat-transcript{max-height:60vh}.rag-chat select{max-width:100%}.rag-chat button{overflow-wrap:anywhere}.rag-chat .open-source{max-width:100%;text-align:left}}
+.rag-chat .text-surface-400{color:var(--muted)}
